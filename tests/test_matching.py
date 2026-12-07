@@ -313,6 +313,78 @@ def test_split_neighbors_and_a_single_neighbor_stay_out():
     assert alone["bucket"] == "drop"
 
 
+def test_hybrid_search_distinguishes_profile_and_product_requirements():
+    from matching.search import PriceSearch
+
+    kitchen = _sku("Средство для мытья стекол 5 л", "чистящие средства")
+    vehicle = _sku("Стеклоомыватель NAST -20°C 5л", "прочее")
+    lid = _sku("Крышка к контейнеру", "посуда одноразовая")
+    search = PriceSearch([kitchen, vehicle, lid])
+
+    wash = search.assess("Стеклоомывающая жидкость 5л. -30гр.", semantic=[kitchen.name])
+    assert wash.profile == "fit"
+    assert wash.sku_match == "conflict"
+    assert wash.candidates[0].sku == vehicle
+    assert wash.candidates[0].differences == ("температура",)
+    assert wash.candidates[0].missing == ()
+
+    assert search.assess("Крышка всасывающего фильтра", semantic=[lid.name]).profile == "out"
+    assert search.assess("Крышка пластмассовая высев.", semantic=[lid.name]).profile == "review"
+    assert search.assess("Крышка", semantic=[lid.name]).sku_match == "review"
+    assert search.assess("Крышка 3056550", semantic=[lid.name]).profile == "review"
+
+    filter_lid = _sku("Крышка фильтра FL1234", "прочее")
+    parts = PriceSearch([filter_lid, lid])
+    assert parts.assess("Крышка вентилятора", semantic=[filter_lid.name]).profile == "out"
+    assert parts.assess(filter_lid.name).sku_match == "match"
+
+
+def test_hybrid_search_finds_exact_product_outside_semantic_neighbors():
+    from matching.search import PriceSearch
+
+    detergent = _sku("Средство для уборки туалетов Чистин 750г", "чистящие средства")
+    old = _sku("Средство для мытья пола 5л", "чистящие средства")
+    search = PriceSearch([detergent, old])
+    result = search.assess("Средство для уборки туалетов Чистин 750 г", semantic=[old.name])
+    assert result.profile == "fit"
+    assert result.sku_match == "match"
+    assert result.candidates[0].sku == detergent
+    assert "name" in result.candidates[0].methods
+    assert "semantic" not in result.candidates[0].methods
+
+
+def test_hybrid_search_compares_explicit_ean_and_pack_size():
+    from dataclasses import replace
+
+    from matching.search import PriceSearch
+
+    gloves = replace(_sku("Перчатки нитриловые 50 пар", "перчатки"), ean="4601234567893")
+    search = PriceSearch([gloves])
+    result = search.assess("Перчатки нитриловые EAN 4601234567893 100 шт")
+    assert result.sku_match == "match"
+    assert result.candidates[0].methods == ("ean", "lexical", "type")
+    conflict = search.assess("Перчатки нитриловые EAN 4601234567893 10 шт")
+    assert conflict.sku_match == "conflict"
+    assert conflict.candidates[0].differences == ("упаковка",)
+
+
+def test_lexical_only_fit_goes_to_owner_without_inventing_a_cosine():
+    soap = _unit(1, 0)
+    negative = _unit(0, 1)
+    sku = _sku("Мыло жидкое 5л", "мыло")
+    from matching.categories import NEGATIVE_SAMPLES
+
+    vectors = {sku.name: soap, **{name: negative for name in NEGATIVE_SAMPLES}}
+    record = classify_procedure(
+        {"id": 40}, [{"name": "Мыло жидкое 5 л"}], build_index([sku], vectors), vectors
+    )
+    assert record["bucket"] == "borderline"
+    assert record["closeness"] is None
+    assert record["lines"][0]["profile"] == "fit"
+    assert record["lines"][0]["sku_match"] == "match"
+    assert "embed_cosine" not in record["lines"][0]
+
+
 def test_catalog_embed_does_not_call_the_model_for_a_full_list():
     class Fake:
         def __init__(self):

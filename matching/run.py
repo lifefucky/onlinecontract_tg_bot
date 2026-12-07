@@ -67,6 +67,7 @@ def classify_procedures(
     positions: dict[int, list[dict]] | None = None,
     terms: dict[int, dict[str, str]] | None = None,
     allow_catalog_embed: bool | None = None,
+    capture_evaluation: bool = False,
 ) -> tuple[list[dict], list[dict], list[dict]]:
     """Classify the given procedures. An empty list does no work.
 
@@ -125,6 +126,7 @@ def classify_procedures(
                 index,
                 vectors,
                 disabled=disabled,
+                capture_evaluation=capture_evaluation,
             )
         )
     kept = [record for record in decisions if record.get("bucket") in {"fit", "borderline"}]

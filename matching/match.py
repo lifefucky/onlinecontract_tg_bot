@@ -1,22 +1,15 @@
-"""Sheet decision: nearest price positions and one category, then one level.
-
-Closeness of a line is the cosine to the nearest price position of the category
-that won the neighbor vote. Closeness of a sheet is the mean of those values.
-The mean is used, not the max, so one very close line does not hide a sheet of
-weak ones. ``FIT_MIN_COSINE`` splits «подходит» and «пограничный». Volume,
-weight, pack count, material, coating, and brand are not gates. False friends
-still are: the dictionary in ``attributes`` and the negative samples.
-"""
+"""Classify a sheet using catalogue search, semantic neighbours and product evidence."""
 
 from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any
 
 import numpy as np
 
-from matching.attributes import cleanup_embed, false_friend, normalize
+from matching.attributes import cleanup_embed, normalize
 from matching.catalog import Sku
 from matching.categories import NEGATIVE_SAMPLES
 from onlinecontract.client import TENDER_LINK
@@ -30,6 +23,9 @@ from matching.config import (
     NEAR_MIN_COSINE,
 )
 from matching.errors import PipelineError
+from matching.evaluation.policy import sku_id
+from matching.products import product_text, product_type, same_type
+from matching.search import PROFILE_FIT, PROFILE_OUT, PriceSearch
 
 IN_SCOPE = "in_scope"
 OUT_OF_SCOPE = "out_of_scope"
@@ -43,6 +39,7 @@ class CatalogIndex:
     categories: list[str]
     matrix: np.ndarray
     negative: np.ndarray
+    search: PriceSearch
 
 
 def build_index(skus: list[Sku], vectors: dict[str, np.ndarray]) -> CatalogIndex:
@@ -69,6 +66,7 @@ def build_index(skus: list[Sku], vectors: dict[str, np.ndarray]) -> CatalogIndex
         categories=categories,
         matrix=np.vstack(rows),
         negative=np.vstack(neg_rows),
+        search=PriceSearch(skus),
     )
 
 
@@ -112,22 +110,11 @@ def _line_record(
     return record
 
 
-def analyze_text(
-    text: str,
+def _semantic_neighbors(
     index: CatalogIndex,
-    vectors: dict[str, np.ndarray],
-    *,
+    vector: np.ndarray,
     disabled: frozenset[str],
-    qty: Any = None,
-    unit: Any = None,
-    price: Any = None,
-) -> dict[str, Any]:
-    if false_friend(normalize(text)):
-        return _line_record(text, qty, unit, price, relation=OUT_OF_SCOPE)
-    vector = vectors.get(cleanup_embed(text))
-    if vector is None:
-        return _line_record(text, qty, unit, price, relation=OUT_OF_SCOPE)
-
+) -> tuple[np.ndarray, list[int]]:
     best_neg = float(np.max(index.negative @ vector))
     scores = index.matrix @ vector
     close: list[tuple[int, float]] = []
@@ -137,37 +124,94 @@ def analyze_text(
             continue
         close.append((idx, score))
     if len(close) < MIN_CLOSE_NEIGHBORS:
-        return _line_record(text, qty, unit, price, relation=OUT_OF_SCOPE)
+        return scores, []
 
     counts = Counter(index.categories[idx] for idx, _score in close)
     category, count = counts.most_common(1)[0]
     if count / len(close) < NEIGHBOR_MAJORITY or category.casefold() in disabled:
-        return _line_record(text, qty, unit, price, relation=OUT_OF_SCOPE)
+        return scores, []
 
-    similar: list[str] = []
-    best: float | None = None
-    for idx, score in close:
-        if index.categories[idx] != category:
-            continue
-        if best is None:
-            best = score
-        name = index.names[idx]
-        if name not in similar:
-            similar.append(name)
-        if len(similar) == 2:
-            break
-    if best is None:
-        return _line_record(text, qty, unit, price, relation=OUT_OF_SCOPE)
-    return _line_record(
+    return scores, [idx for idx, _ in close if index.categories[idx] == category]
+
+
+def analyze_text(
+    text: str,
+    index: CatalogIndex,
+    vectors: dict[str, np.ndarray],
+    *,
+    disabled: frozenset[str],
+    qty: Any = None,
+    unit: Any = None,
+    price: Any = None,
+    capture_evaluation: bool = False,
+) -> dict[str, Any]:
+    vector = vectors.get(cleanup_embed(text))
+    scores, neighbors = _semantic_neighbors(index, vector, disabled) if vector is not None else (None, [])
+    assessment = index.search.assess(text, semantic=(index.names[i] for i in neighbors), disabled=disabled)
+    primary = assessment.candidates[0] if assessment.candidates else None
+    keep = primary is not None and assessment.profile != PROFILE_OUT
+    score = None
+    if keep and scores is not None:
+        # Preserve the accepted semantic score for the legacy sheet threshold.
+        # A lexical-only hit has no accepted semantic neighbour.
+        same_category = [
+            i for i in neighbors
+            if index.categories[i] == primary.sku.category and (
+                assessment.product_type is None or same_type(
+                    assessment.product_type, product_type(product_text(index.names[i]))
+                )
+            )
+        ]
+        if same_category:
+            score = float(scores[same_category[0]])
+    record = _line_record(
         text,
         qty,
         unit,
         price,
-        relation=IN_SCOPE,
-        category=category,
-        score=best,
-        similar=similar[:2],
+        relation=IN_SCOPE if keep else OUT_OF_SCOPE,
+        category=primary.sku.category if keep else None,
+        score=score,
+        similar=[candidate.sku.name for candidate in assessment.candidates] if keep else None,
     )
+    record["profile"] = assessment.profile
+    record["sku_match"] = assessment.sku_match
+    record["product_type"] = assessment.product_type
+    record["match_reason"] = assessment.reason
+    if primary:
+        record["sku_differences"] = list(primary.differences)
+        record["sku_missing"] = list(primary.missing)
+        record["match_methods"] = list(primary.methods)
+    if capture_evaluation:
+        raw_neighbors = (
+            (index.names[i] for i in _top_indexes(scores, 8)) if scores is not None else ()
+        )
+        evidence = index.search.assess(
+            text, semantic=raw_neighbors, disabled=disabled,
+            candidate_limit=8, for_evaluation=True,
+        )
+        candidates = [
+            {
+                "id": sku_id(candidate.sku.name, candidate.sku.ean, candidate.sku.sheet, candidate.sku.category),
+                "name": candidate.sku.name,
+                "ean": candidate.sku.ean,
+                "category": candidate.sku.category,
+                "status": candidate.status,
+                "differences": candidate.differences,
+                "missing": candidate.missing,
+            }
+            for candidate in evidence.candidates
+        ]
+        record["candidates"] = candidates
+        record["primary_score"] = None
+        record["catalog_exclusion"] = evidence.profile == PROFILE_OUT
+        if candidates and vector is not None:
+            sku_vector = vectors.get(cleanup_embed(candidates[0]["name"]))
+            if sku_vector is not None:
+                pair_score = float(sku_vector @ vector)
+                if isfinite(pair_score) and np.any(vector) and np.any(sku_vector):
+                    record["primary_score"] = max(-1.0, min(1.0, pair_score))
+    return record
 
 
 def _sheet_lines(
@@ -176,6 +220,7 @@ def _sheet_lines(
     vectors: dict[str, np.ndarray],
     *,
     disabled: frozenset[str],
+    capture_evaluation: bool = False,
 ) -> list[dict]:
     lines: list[dict] = []
     for position in positions:
@@ -188,6 +233,7 @@ def _sheet_lines(
                 qty=position.get("qty"),
                 unit=position.get("unit"),
                 price=position.get("price"),
+                capture_evaluation=capture_evaluation,
             )
         )
     return lines
@@ -210,7 +256,7 @@ def _closeness(lines: list[dict]) -> float | None:
     return float(sum(scores) / len(scores))
 
 
-def _public_record(procedure: dict, lines: list[dict], bucket: str, closeness: float) -> dict[str, Any]:
+def _public_record(procedure: dict, lines: list[dict], bucket: str, closeness: float | None) -> dict[str, Any]:
     procedure_id = int(procedure["id"])
     owner = procedure.get("owner")
     owner_name = owner.get("name", "") if isinstance(owner, dict) else (owner or "")
@@ -235,13 +281,13 @@ def _public_record(procedure: dict, lines: list[dict], bucket: str, closeness: f
         "categories": _categories(lines),
         "in_scope": len(in_scope),
         "line_count": len(lines),
-        "closeness": round(closeness, 6),
+        "closeness": round(closeness, 6) if closeness is not None else None,
         "lines": lines,
         "spec_docs": None,
         "note": (
-            "Решение по открытым названиям позиций. Файлы ТЗ не скачивались. "
-            "Близость — средний косинус к ближайшей позиции выбранной категории "
-            "(baai/bge-m3, dense). Объём, вес, фасовка и бренд не учитываются."
+            "Оценка профиля и товара в прайсе основана на открытых названиях. "
+            "Близость — средний косинус принятых семантических соседей по позициям. "
+            "Требования ТЗ оцениваются отдельно."
         ),
     }
     if "useNDS" in procedure:
@@ -262,11 +308,20 @@ def classify_procedure(
     vectors: dict[str, np.ndarray],
     *,
     disabled: frozenset[str] | None = None,
+    capture_evaluation: bool = False,
 ) -> dict[str, Any]:
     disabled = disabled if disabled is not None else frozenset()
-    lines = _sheet_lines(positions, index, vectors, disabled=disabled)
-    closeness = _closeness(lines)
-    if closeness is None:
+    lines = _sheet_lines(positions, index, vectors, disabled=disabled, capture_evaluation=capture_evaluation)
+    if capture_evaluation:
+        # A dropped sheet may be promoted by the positional cascade and needs a complete card.
+        return _classify_lines(procedure, lines, keep_drop_details=True)
+    return _classify_lines(procedure, lines)
+
+
+def _classify_lines(procedure: dict, lines: list[dict], *, keep_drop_details: bool = False) -> dict:
+    if not any(line["relation"] == IN_SCOPE for line in lines):
+        if keep_drop_details:
+            return _public_record(procedure, lines, "drop", None)
         return {
             "bucket": "drop",
             "procedure_id": int(procedure["id"]),
@@ -275,7 +330,9 @@ def classify_procedure(
             "line_count": len(lines),
             "in_scope": 0,
         }
-    bucket = BUCKET_FIT if closeness >= FIT_MIN_COSINE else BUCKET_BORDERLINE
+    closeness = _closeness(lines)
+    has_profile_match = any(line["profile"] == PROFILE_FIT for line in lines)
+    bucket = BUCKET_FIT if has_profile_match and closeness is not None and closeness >= FIT_MIN_COSINE else BUCKET_BORDERLINE
     return _public_record(procedure, lines, bucket, closeness)
 
 

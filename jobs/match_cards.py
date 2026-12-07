@@ -8,12 +8,29 @@ from html import escape
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from matching.search import (
+    ASSESSMENT_FIELDS,
+    PROFILE_FIT,
+    PROFILE_REVIEW,
+    SKU_CONFLICT,
+    SKU_MATCH,
+    SKU_NONE,
+    SKU_REVIEW,
+)
+
 MATCHED_RELATIONS = frozenset({"in_scope"})
 BUCKET_FIT = "fit"
 BUCKET_BORDERLINE = "borderline"
 BUCKET_TITLE = {
     BUCKET_FIT: "Подходит",
     BUCKET_BORDERLINE: "Пограничный",
+}
+PROFILE_TITLE = {PROFILE_FIT: "по профилю", PROFILE_REVIEW: "профиль требует проверки"}
+SKU_TITLE = {
+    SKU_MATCH: "совпадает по описанию",
+    SKU_REVIEW: "нужно проверить",
+    SKU_CONFLICT: "характеристики расходятся",
+    SKU_NONE: "вариант не найден",
 }
 
 
@@ -33,6 +50,7 @@ def content_hash(record: dict) -> str:
                 "relation": line.get("relation"),
                 "similar": line.get("similar"),
                 "unit": line.get("unit"),
+                **{field: line[field] for field in ASSESSMENT_FIELDS if field in line},
             }
             for line in matched_lines(record)
         ],
@@ -101,6 +119,16 @@ def _similar_text(line: dict) -> str:
     return f" — похоже на «{joined}»"
 
 
+def _assessment_text(line: dict) -> str:
+    profile = PROFILE_TITLE.get(line.get("profile"))
+    sku = SKU_TITLE.get(line.get("sku_match"))
+    if not profile or not sku:
+        return ""
+    details = line.get("sku_differences") or line.get("sku_missing") or []
+    suffix = f" ({escape(', '.join(details))})" if details else ""
+    return f"\n  Профиль — {profile}. Товар из прайса — {sku}{suffix}."
+
+
 def _admin_note(record: dict) -> str:
     """Level, categories, how many lines are in scope, and one or two similar positions."""
     lines: list[str] = []
@@ -123,7 +151,7 @@ def _admin_note(record: dict) -> str:
         shown = interesting[:12]
         for line in shown:
             name = escape(str(line.get("tender_name") or ""))
-            lines.append(f"• {name}{_qty(line)}{_similar_text(line)}")
+            lines.append(f"• {name}{_qty(line)}{_similar_text(line)}{_assessment_text(line)}")
         hidden = len(interesting) - len(shown)
         if hidden > 0:
             lines.append(f"ещё {hidden}")

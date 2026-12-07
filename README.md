@@ -96,3 +96,5 @@ pytest
 ---
 
 Дополнительно: конфигурация и секреты — [`docs/misc.md`](docs/misc.md); план работ — [`plans/README.md`](plans/README.md).
+
+[Оценка сопоставления и пороги по позициям](docs/matching-evaluation.md)

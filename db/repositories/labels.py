@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.models.match_label import MatchLabel, MatchOffer
+from matching.search import ASSESSMENT_FIELDS
 
 
 def _in_scope_lines(record: dict) -> list[dict]:
@@ -24,6 +25,7 @@ def _in_scope_lines(record: dict) -> list[dict]:
                 "similar": list(line.get("similar") or [])[:2],
                 "qty": line.get("qty"),
                 "unit": line.get("unit"),
+                **{field: line[field] for field in ASSESSMENT_FIELDS if field in line},
             }
         )
     return lines

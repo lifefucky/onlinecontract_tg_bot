@@ -400,7 +400,11 @@ def _patch_poll(monkeypatch, *, stored, load, match=None):
     monkeypatch.setattr(intersection_feed, "_write_match_state", write_state)
     monkeypatch.setattr(intersection_feed, "_warn_stale_price", warn)
     if match is not None:
-        monkeypatch.setattr(intersection_feed, "_match_procedures", match)
+        def classify(procedures):
+            fit, borderline, errors = match(procedures)
+            return fit, borderline, errors, []
+
+        monkeypatch.setattr(intersection_feed, "_match_procedures", classify)
     return saved
 
 

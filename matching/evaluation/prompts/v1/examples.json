@@ -1,0 +1,18 @@
+[
+  {
+    "input": {"name":"Мыло жидкое 0,5 л", "unit":"шт", "candidates":[{"id":"A","name":"Мыло жидкое 500 мл","ean":null}]},
+    "output": {"profile":"fit","sku_fit":"match","candidate_id":"A","reason":"Совпадают вид товара и объём 500 мл."}
+  },
+  {
+    "input": {"name":"Нитриловые перчатки L", "unit":"пара", "candidates":[{"id":"B","name":"Нитриловые перчатки M","ean":null}]},
+    "output": {"profile":"fit","sku_fit":"conflict","candidate_id":"B","reason":"Нужен размер L, у кандидата M."}
+  },
+  {
+    "input": {"name":"Пакеты 60 л, 35 мкм", "unit":null, "candidates":[{"id":"C","name":"Пакеты 60 л","ean":null}]},
+    "output": {"profile":"fit","sku_fit":"unknown","candidate_id":null,"reason":"Толщина кандидата не указана."}
+  },
+  {
+    "input": {"name":"Дозатор для жидкого мыла", "unit":"шт", "candidates":[{"id":"D","name":"Мыло жидкое","ean":null}]},
+    "output": {"profile":"out","sku_fit":"conflict","candidate_id":"D","reason":"Нужен дозатор, кандидат является мылом."}
+  }
+]

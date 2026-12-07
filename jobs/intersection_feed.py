@@ -344,7 +344,7 @@ def _load_all_procedures() -> tuple[list[dict], set[int]]:
     return chosen, procedure_ids(procedures)
 
 
-def _match_procedures(procedures: list[dict]) -> tuple[list[dict], list[dict], set[int]]:
+def _match_procedures(procedures: list[dict]) -> tuple[list[dict], list[dict], set[int], list[dict]]:
     from matching.config import POSITION_REFRESH_SECONDS
     from matching.run import classify_procedures
     from matching.tenders import position_error_ids, stale_position_ids
@@ -352,12 +352,50 @@ def _match_procedures(procedures: list[dict]) -> tuple[list[dict], list[dict], s
     ids = [int(row["id"]) for row in procedures]
     refresh_ids = set(stale_position_ids(ids, max_age_seconds=POSITION_REFRESH_SECONDS))
     refresh_ids.update(position_error_ids(ids))
-    fit, borderline, _decisions = classify_procedures(procedures, refresh_ids=refresh_ids)
+    fit, borderline, decisions = classify_procedures(procedures, refresh_ids=refresh_ids, capture_evaluation=True)
     errors = position_error_ids(ids)
     if errors:
         fit = [record for record in fit if int(record["procedure_id"]) not in errors]
         borderline = [record for record in borderline if int(record["procedure_id"]) not in errors]
-    return fit, borderline, errors
+    return fit, borderline, errors, decisions
+
+
+def _evaluate_batch(decisions: list[dict], errors: set[int], fingerprint: str, rules: str):
+    from pathlib import Path
+
+    from matching.catalog import find_price_xls, price_fingerprint
+    from matching.evaluation.live import apply_cascade
+    from matching.evaluation.policy import Thresholds, storage_path
+    from matching.evaluation.store import JudgeCache, archive_catalog, save_snapshots, snapshot_rules
+
+    thresholds = Thresholds.from_env()
+    if not decisions:
+        return None
+    path = storage_path()
+    price = Path(find_price_xls())
+    if price_fingerprint(price) != fingerprint:
+        raise ValueError("price changed during matching; retry with the new catalogue")
+    try:
+        archive_catalog(path, price, fingerprint)
+        save_snapshots(path, decisions, errors=errors, fingerprint=fingerprint, rules=rules)
+    except Exception as exc:
+        logger.warning("evaluation snapshot could not be saved (%s)", type(exc).__name__)
+        if thresholds is not None:
+            raise
+    if thresholds is None:
+        return None
+    budget = int(environ.get("MATCH_JUDGE_CALLS_PER_POLL", "3"))
+    if budget < 1:
+        raise ValueError("MATCH_JUDGE_CALLS_PER_POLL must be positive")
+    valid = [item for item in decisions if item["procedure_id"] not in errors]
+    records, retry = apply_cascade(valid, thresholds, JudgeCache(path, budget),
+                                   fingerprint=fingerprint, rules=snapshot_rules(rules))
+    if price_fingerprint(price) != fingerprint:
+        raise ValueError("price changed during model review; retry with the new catalogue")
+    from matching.match import link_duplicates
+
+    link_duplicates(records)
+    return records, retry
 
 
 def _live_match_state() -> tuple[str, str]:
@@ -672,7 +710,8 @@ async def poll_new_matches(bot: Bot) -> int:
     try:
         # Same lock as the owner's «Посчитать» button: that call rewrites the embedding cache.
         async with catalog_embed_lock:
-            fit, borderline, position_errors = await asyncio.to_thread(_match_procedures, fresh)
+            fit, borderline, position_errors, decisions = await asyncio.to_thread(_match_procedures, fresh)
+        evaluation = await asyncio.to_thread(_evaluate_batch, decisions, position_errors, fingerprint, rules)
     except (Exception, SystemExit) as exc:
         logger.exception("match poll failed while matching")
         from matching.errors import CatalogEmbedRequired
@@ -697,10 +736,10 @@ async def poll_new_matches(bot: Bot) -> int:
             bot,
             f"Не удалось скачать позиции для процедур: {_id_text(set(position_errors))}.",
         )
-    records = fit + borderline
-    logger.info("match poll intersections fit=%s borderline=%s", len(fit), len(borderline))
+    records, pending = evaluation if evaluation is not None else (fit + borderline, set())
+    logger.info("match poll intersections=%s awaiting_model=%s", len(records), len(pending))
     sent, post_failed = await post_match_records(bot, records)
-    failed = position_errors | post_failed
+    failed = position_errors | post_failed | pending
     await _write_seen(next_seen_ids(current, failed))
     await _write_match_state(fingerprint, rules)
     logger.info("match poll sent=%s retry=%s", sent, len(failed))
