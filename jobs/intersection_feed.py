@@ -7,19 +7,20 @@ import json
 import logging
 import time
 from collections.abc import Iterable
-from datetime import date
+from datetime import date, datetime, timezone
 from os import environ
+from uuid import uuid4
 
 from aiogram import Bot
+from aiogram.types import LinkPreviewOptions
 from sqlalchemy.exc import IntegrityError
 
 from db.repositories import kv, labels, shown, users
 from db.session import get_session_maker
 from jobs.embed_lock import catalog_embed_lock
-from jobs.match_cards import BUCKET_FIT, BUCKET_TITLE, _card_keyboard, content_hash, format_match_card
+from jobs.match_cards import BUCKET_FIT, BUCKET_TITLE, content_hash, format_match_card, match_card_keyboard
 from misc.admins import get_admin_ids
 from misc.load_env import load_project_env
-from tgbot.ui.messages import split_telegram_messages
 
 logger = logging.getLogger(__name__)
 
@@ -543,6 +544,25 @@ async def match_recipient_ids(admin_ids: Iterable[int] | None = None) -> list[in
         return await users.list_match_recipient_ids(session, extra_ids=admin_ids)
 
 
+async def _remember_post(message, *, chat_id: int, batch_id: str, procedure_id: int | None, part_index: int) -> None:
+    message_id = getattr(message, "message_id", None)
+    if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+        logger.warning("match post returned no Telegram message id chat=%s", chat_id)
+        return
+    maker = get_session_maker()
+    try:
+        async with maker() as session:
+            await shown.record_message(
+                session, chat_id=chat_id, message_id=message_id, batch_id=batch_id, source="feed",
+                procedure_id=procedure_id, part_index=part_index,
+                sent_at=getattr(message, "date", None) or datetime.now(timezone.utc),
+            )
+            await session.commit()
+    except Exception:
+        logger.exception("match post sent but ledger write failed chat=%s message=%s batch=%s",
+                         chat_id, message_id, batch_id)
+
+
 async def post_match_records(bot: Bot, records: list[dict]) -> tuple[int, set[int]]:
     """Send intersections. Return how many cards were delivered and which ids failed."""
     if not records:
@@ -556,6 +576,7 @@ async def post_match_records(bot: Bot, records: list[dict]) -> tuple[int, set[in
     failed: set[int] = set()
     send_failed: set[int] = set()
     sent = 0
+    batch_id = uuid4().hex
     maker = get_session_maker()
     for chat_id in recipients:
         async with maker() as session:
@@ -565,32 +586,16 @@ async def post_match_records(bot: Bot, records: list[dict]) -> tuple[int, set[in
         if not pending:
             logger.info("match poll nothing new chat=%s", chat_id)
             continue
-        if for_admin:
-            fit_n = sum(1 for record in pending if record.get("bucket") == BUCKET_FIT)
-            header = f"Пересечения с прайсом: подходит {fit_n}, пограничных {len(pending) - fit_n}."
-            try:
-                await bot.send_message(chat_id, header)
-            except Exception:
-                logger.exception("match poll header failed chat=%s", chat_id)
-                pending_ids = {int(record["procedure_id"]) for record in pending}
-                failed.update(pending_ids)
-                send_failed.update(pending_ids)
-                continue
-            await asyncio.sleep(SEND_GAP_SECONDS)
         for record in pending:
             procedure_id = int(record["procedure_id"])
             digest = content_hash(record)
-            chunks = split_telegram_messages(format_match_card(record, for_admin=for_admin))
             try:
-                for index, chunk in enumerate(chunks):
-                    markup = (
-                        _card_keyboard(procedure_id, for_admin=for_admin, content_hash=digest)
-                        if index == len(chunks) - 1
-                        else None
-                    )
-                    await bot.send_message(chat_id, chunk, reply_markup=markup)
-                    if index + 1 < len(chunks):
-                        await asyncio.sleep(SEND_GAP_SECONDS)
+                message = await bot.send_message(
+                    chat_id, format_match_card(record), reply_markup=match_card_keyboard(procedure_id, digest),
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+                await _remember_post(message, chat_id=chat_id, batch_id=batch_id,
+                                     procedure_id=procedure_id, part_index=0)
                 async with maker() as session:
                     try:
                         await shown.mark_shown(

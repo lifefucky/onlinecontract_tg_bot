@@ -37,6 +37,17 @@ def parse_match_feedback(data: str) -> tuple[int, str, str]:
     return procedure_id, decision, token
 
 
+def parse_match_view(data: str) -> tuple[int, str, int]:
+    """Page 0 restores the summary. Positive pages show saved matches."""
+    kind, raw_id, token, raw_page = data.split("|", 3)
+    procedure_id, page = int(raw_id), int(raw_page)
+    if kind != "mv" or procedure_id <= 0 or page < 0:
+        raise ValueError(data)
+    if len(token) != 16 or any(char not in "0123456789abcdef" for char in token):
+        raise ValueError(token)
+    return procedure_id, token, page
+
+
 def parse_delete_user_callback(data: str) -> tuple[str, int]:
     """Parse ``adel|<id>`` (confirm) or ``adelx|<id>`` (cancel)."""
     action, raw_id = data.split("|", 1)

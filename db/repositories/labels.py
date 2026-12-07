@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from db.models.match_label import MatchLabel, MatchOffer
 from matching.search import ASSESSMENT_FIELDS
 
+CARD_FIELDS = ("name", "owner", "link", "trade_window", "useNDS", "nds", "ownerSrok", "ownerSklad")
+
 
 def _in_scope_lines(record: dict) -> list[dict]:
     lines = []
@@ -39,6 +41,7 @@ async def save_offer(session: AsyncSession, record: dict, *, content_hash: str) 
     if not isinstance(closeness, (int, float)) or isinstance(closeness, bool):
         closeness = 0.0
     payload = json.dumps(lines, ensure_ascii=False)
+    card = json.dumps({key: record[key] for key in CARD_FIELDS if key in record}, ensure_ascii=False, default=str)
     existing = await session.scalar(
         select(MatchOffer).where(
             MatchOffer.procedure_id == procedure_id,
@@ -52,6 +55,7 @@ async def save_offer(session: AsyncSession, record: dict, *, content_hash: str) 
                 content_hash=content_hash,
                 level=str(record.get("bucket") or ""),
                 lines_json=payload,
+                card_json=card,
                 closeness=float(closeness),
                 in_scope_count=int(record.get("in_scope") or len(lines)),
                 line_count=int(record.get("line_count") or 0),
@@ -60,10 +64,29 @@ async def save_offer(session: AsyncSession, record: dict, *, content_hash: str) 
     else:
         existing.level = str(record.get("bucket") or "")
         existing.lines_json = payload
+        existing.card_json = card
         existing.closeness = float(closeness)
         existing.in_scope_count = int(record.get("in_scope") or len(lines))
         existing.line_count = int(record.get("line_count") or 0)
     await session.flush()
+
+
+async def load_card(session: AsyncSession, *, procedure_id: int, content_token: str) -> dict | None:
+    """Restore exactly the card version behind the Telegram button."""
+    offers = (await session.scalars(select(MatchOffer).where(
+        MatchOffer.procedure_id == procedure_id,
+        MatchOffer.content_hash.startswith(content_token, autoescape=True),
+        MatchOffer.card_json.is_not(None),
+    ).limit(2))).all()
+    if len(offers) != 1:
+        return None
+    offer = offers[0]
+    return {
+        **json.loads(offer.card_json),
+        "procedure_id": procedure_id,
+        "bucket": offer.level,
+        "lines": [dict(line, relation="in_scope") for line in json.loads(offer.lines_json)],
+    }
 
 
 async def record_feedback(

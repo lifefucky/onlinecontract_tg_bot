@@ -7,20 +7,23 @@ import logging
 from typing import Any
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
     ChatMemberUpdated,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Message,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from db.enums import MessageTrackScope, StartResult
-from db.repositories import api_cache, chats, message_tracks, users
+from db.repositories import api_cache, chats, labels, message_tracks, users
 from db.schemas.chat import ChatRow, ChatUpsert
 from db.schemas.user import UserStart
+from jobs.match_cards import format_match_card, format_match_details, match_card_keyboard
 from onlinecontract.client import OnlineContract
 from misc.admins import get_admin_ids
 from tgbot.admin import admin_help_text, install_command_menu
@@ -32,7 +35,7 @@ from tgbot.ui import (
     onlc_text_and_data,
     split_telegram_messages,
 )
-from tgbot.ui.callbacks import parse_pagination_callback
+from tgbot.ui.callbacks import parse_match_view, parse_pagination_callback
 
 PAGE_SIZE = 7
 SEND_DELAY = 0.06
@@ -44,6 +47,35 @@ CATEGORY_CALLBACK_IDS = frozenset(data for _, data in onlc_text_and_data)
 
 def register_user_handlers(dispatcher: Dispatcher) -> None:
     dispatcher.include_router(router)
+
+
+@router.callback_query(F.data.startswith("mv|"))
+async def on_match_view(query: CallbackQuery, session: AsyncSession) -> None:
+    message = query.message
+    if not isinstance(message, Message) or message.chat.id != query.from_user.id:
+        await query.answer("Карточка недоступна.", show_alert=True)
+        return
+    try:
+        procedure_id, token, page = parse_match_view(query.data or "")
+        card = await labels.load_card(session, procedure_id=procedure_id, content_token=token)
+        if card is None:
+            await query.answer("Детали этой карточки недоступны.", show_alert=True)
+            return
+        text, pages = format_match_details(card, page) if page else (format_match_card(card), 1)
+    except ValueError:
+        await query.answer("Кнопка больше недоступна.", show_alert=True)
+        return
+    try:
+        await message.edit_text(
+            text, reply_markup=match_card_keyboard(procedure_id, token, page=page, pages=pages,
+                                                  for_admin=query.from_user.id in get_admin_ids()),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" not in str(exc).casefold():
+            await query.answer("Не удалось обновить карточку.", show_alert=True)
+            return
+    await query.answer()
 
 
 def _chat_type_str(chat: Any) -> str:

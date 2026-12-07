@@ -1,7 +1,10 @@
+from datetime import datetime, timezone
+
 from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from db.models import ShownProcedure
+from db.models import MatchMessage, ShownProcedure
 
 
 async def known_keys(session: AsyncSession, telegram_chat_id: int) -> set[int]:
@@ -31,3 +34,15 @@ async def mark_shown(
         )
     )
     await session.flush()
+
+
+async def record_message(
+    session: AsyncSession, *, chat_id: int, message_id: int, sent_at: datetime,
+    batch_id: str, source: str, procedure_id: int | None, part_index: int,
+) -> None:
+    """Record each Telegram acknowledgement independently of full card delivery."""
+    await session.execute(insert(MatchMessage).values(
+        telegram_chat_id=chat_id, telegram_message_id=message_id,
+        sent_at=sent_at.astimezone(timezone.utc), batch_id=batch_id, source=source,
+        procedure_id=procedure_id, part_index=part_index,
+    ).on_conflict_do_nothing(index_elements=["telegram_chat_id", "telegram_message_id"]))

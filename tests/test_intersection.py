@@ -4,11 +4,16 @@ import asyncio
 import json
 import logging
 import os
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
+from aiogram.types import CallbackQuery, Chat, Message, User
+from sqlalchemy import select
 
 import jobs.intersection_feed as intersection_feed
-from db.repositories import kv, shown, users
+from db.models import MatchMessage
+from db.repositories import kv, labels, shown, users
 from db.schemas.user import UserStart
 from db.session import bind_engine, create_async_engine_from_url, get_session_maker, init_db_schema, reset_engine
 from jobs.intersection_feed import (
@@ -27,7 +32,8 @@ from jobs.intersection_feed import (
     select_new_procedures,
     select_unseen,
 )
-from jobs.match_cards import content_hash, format_match_card
+from jobs.match_cards import content_hash, format_match_card, format_match_details, match_card_keyboard
+from tgbot.user import on_match_view
 
 
 @pytest.fixture(autouse=True)
@@ -121,80 +127,75 @@ def test_select_unseen_skips_known_procedure_even_when_lines_change():
     assert len(select_unseen([fresh, fresh], set())) == 1
 
 
-def test_format_match_card_escapes_title_and_splits_audience():
+def test_card_summary_and_details_have_separate_readable_blocks():
     record = _record(
-        owner='АО "Казанский жировой комбинат" <script>',
-        link="https://onlinecontract.ru/tenders/588845?a=1&b=2",
-        name="Хозяйственные товары <СИЗ>",
-        useNDS=1,
-        nds=20,
-        ownerSrok="Постоплата не менее 60 дней",
-        ownerSklad="Разовая закупка, апрель 2025.",
-        confidence="high",
-        possible_duplicate_of=544775,
+        owner='АО "ЗАВОД" <script>', link="https://onlinecontract.ru/tenders/588845?a=1&b=2",
+        name="Хозяйственные товары <СИЗ>", useNDS=1, nds=20,
+        ownerSrok="Постоплата", ownerSklad="10 рабочих дней",
     )
-    user = format_match_card(record)
-    admin = format_match_card(record, for_admin=True)
-    assert '<a href="https://onlinecontract.ru/tenders/588845?a=1&amp;b=2">' in user
-    assert "АО &quot;Казанский жировой комбинат&quot; &lt;script&gt;[588845]</a>" in user
-    assert "<script>" not in user
-    assert "a=1&b=2" not in user
-    assert "Наименование:" in user
-    assert "Хозяйственные товары &lt;СИЗ&gt;" in user
-    assert "20 %" in user
-    assert "Условия:" in user
-    assert "Условия оплаты:" in user
-    assert "Постоплата не менее 60 дней" in user
-    assert "Сроки поставки:" in user
-    assert "Разовая закупка, апрель 2025." in user
-    assert "Подходит" not in user
-    assert "Пограничный" not in user
-    assert "Почему" not in user
-    assert "Категории" not in user
-    assert "похоже на" not in user
-    assert "Похожий лист" not in user
-    assert "Окно" not in user
-    assert admin.startswith(user)
-    assert "Подходит" in admin
-    assert "Почему" not in admin
-    assert "Категории" in admin
-    assert "перчатки, пакеты" in admin
-    assert "1 из 2" in admin
-    assert "похоже на" in admin
-    assert "Перчатки х/б 10 класс" in admin
-    assert "Перчатки х/б эконом" in admin
-    assert "Похожий лист" in admin
-    assert "544775" in admin
-    assert "Микроволновка" not in admin
-    assert "Уверенность" not in admin
-    assert "high" not in admin
-
-    borderline = _record(bucket="borderline", categories=["мыло"], in_scope=2, line_count=4, closeness=0.6)
-    borderline_user = format_match_card(borderline)
-    borderline_admin = format_match_card(borderline, for_admin=True)
-    assert "Пограничный" not in borderline_user
-    assert "Подходит" not in borderline_user
-    assert "Почему" not in borderline_user
-    assert "Пограничный" in borderline_admin
-    assert "2 из 4" in borderline_admin
-    assert "Почему" not in borderline_admin
+    summary = format_match_card(record)
+    details, pages = format_match_details(record, 1)
+    assert pages == 1
+    assert 'href="https://onlinecontract.ru/tenders/588845?a=1&amp;b=2"' in summary
+    assert "Хозяйственные товары &lt;СИЗ&gt; · №588845</a></b>\n\n" in summary
+    assert "<b>Заказчик</b> — АО &quot;ЗАВОД&quot; &lt;script&gt;" in summary
+    assert "<b>Приём предложений до</b> — 23 октября 2026, 11:00" in summary
+    assert "20 %\n\n<b>Оплата</b> — Постоплата\n<b>Поставка</b> — 10 рабочих дней" in summary
+    assert "Перчатки х/б" not in summary
+    assert "Совпадения с прайсом</b>\n\n<b>Перчатки х/б</b>" in details
+    assert "<b>В прайсе</b> — Перчатки х/б 10 класс" in details
+    assert "Микроволновка" not in details
+    assert "Постоплата" not in details
 
 
-def test_format_match_card_omits_missing_fields():
-    bare = format_match_card(_record(name="  "))
-    assert "Наименование" not in bare
-    assert "НДС" not in bare
-    assert "Условия" not in bare
-    without_vat = format_match_card(_record(useNDS=0, nds=20, ownerSrok="  ", ownerSklad=""))
-    assert "НДС:</b> Нет" in without_vat
-    assert "20 %" not in without_vat
-    assert "Условия" not in without_vat
-    payment_only = format_match_card(
-        _record(useNDS=True, nds=None, ownerSrok="Постоплата", ownerSklad=None)
+def test_card_omits_blank_values_and_paginates_without_losing_positions():
+    from html import unescape
+    import re
+
+    assert format_match_card(_record(name=" ", owner=" ", trade_window={}, useNDS=None)) == (
+        '<b><a href="https://onlinecontract.ru/tenders/588845">Конкурсный лист · №588845</a></b>'
     )
-    assert "НДС" not in payment_only
-    assert "Условия оплаты:" in payment_only
-    assert "Сроки поставки" not in payment_only
+    line = dict(_record()["lines"][0], tender_name="👋<& " * 200, sku_missing=["размер"])
+    record = _record(lines=[line] * 3 + [dict(line, tender_name="Последняя позиция")])
+    details, pages = format_match_details(record, 1)
+    visible = unescape(re.sub(r"<[^>]+>", "", details))
+    assert len(visible.encode("utf-16-le")) // 2 < 4096
+    assert pages == 2
+    assert details.count("<b>В прайсе</b>") == 3
+    assert "\n\n<b>👋&lt;&amp;" in details
+    assert "<b>Уточнить</b> — размер" in details
+    assert "Последняя позиция" in format_match_details(record, 2)[0]
+
+
+@pytest.mark.asyncio
+async def test_match_view_toggles_the_same_persisted_card(session, monkeypatch):
+    monkeypatch.setenv("ADMIN_IDS", "20")
+    edited = []
+
+    async def edit(message, text, **kwargs):
+        edited.append((message.message_id, text, kwargs))
+
+    async def answer(query, *args, **kwargs):
+        assert not kwargs.get("show_alert")
+
+    monkeypatch.setattr(Message, "edit_text", edit)
+    monkeypatch.setattr(CallbackQuery, "answer", answer)
+    record = _record()
+    digest = content_hash(record)
+    await labels.save_offer(session, record, content_hash=digest)
+    message = Message(message_id=7, date=datetime.now(timezone.utc), chat=Chat(id=20, type="private"))
+    owner = User(id=20, is_bot=False, first_name="Владелец")
+    button = match_card_keyboard(record["procedure_id"], digest).inline_keyboard[0][0]
+    query = CallbackQuery(id="a", from_user=owner, chat_instance="chat", message=message, data=button.callback_data)
+    await on_match_view(query, session)
+    expanded = edited[0][2]["reply_markup"]
+    assert edited[0][0] == 7
+    assert "Перчатки х/б" in edited[0][1] and "Микроволновка" not in edited[0][1]
+    assert edited[0][2]["link_preview_options"].is_disabled
+    assert expanded.inline_keyboard[0][0].text == "Подходит"
+    back = expanded.inline_keyboard[-1][0]
+    await on_match_view(query.model_copy(update={"data": back.callback_data}), session)
+    assert edited[1][0] == 7 and edited[1][1] == format_match_card(record)
 
 
 def test_public_record_carries_vat_and_shared_terms(tmp_path, monkeypatch):
@@ -351,13 +352,35 @@ class RecordingBot:
         self.sent: list[tuple[int, str]] = []
         self.markups: list[object] = []
 
-    async def send_message(self, chat_id, text, reply_markup=None):
+    async def send_message(self, chat_id, text, reply_markup=None, **options):
         self.sent.append((int(chat_id), text))
         self.markups.append(reply_markup)
+        return SimpleNamespace(message_id=len(self.sent), date=datetime.now(timezone.utc))
 
 
 def _notices(bot: RecordingBot) -> list[str]:
     return [text for _chat, text in bot.sent if text.startswith("⚠️")]
+
+
+@pytest.mark.asyncio
+async def test_partial_match_preserves_actual_telegram_ids(monkeypatch):
+    monkeypatch.setenv("ADMIN_IDS", "10")
+    monkeypatch.setattr(intersection_feed, "SEND_GAP_SECONDS", 0)
+
+    class PartialBot(RecordingBot):
+        async def send_message(self, chat_id, text, reply_markup=None, **options):
+            if "№3</a>" in text:
+                raise RuntimeError("delivery failed")
+            return await super().send_message(chat_id, text, reply_markup, **options)
+
+    assert await post_match_records(PartialBot(), [_record(), _record(procedure_id=3)]) == (1, {3})
+    async with get_session_maker()() as db:
+        rows = (await db.scalars(select(MatchMessage).order_by(MatchMessage.telegram_message_id))).all()
+        assert [(row.telegram_message_id, row.procedure_id, row.part_index) for row in rows] == [
+            (1, 588845, 0),
+        ]
+        assert rows[0].batch_id
+        assert await shown.known_keys(db, 10) == {588845}
 
 
 def _assert_notice_is_safe(text: str) -> None:
@@ -434,8 +457,8 @@ async def test_borderline_goes_only_to_owners(monkeypatch):
     sent, failed = await post_match_records(bot, [_record(bucket="borderline")])
     assert sent == 1
     assert failed == set()
-    assert [chat for chat, _text in bot.sent] == [11, 11]
-    assert "Пограничный" in bot.sent[1][1]
+    assert [chat for chat, _text in bot.sent] == [11]
+    assert bot.sent[0][1] == format_match_card(_record(bucket="borderline"))
 
 
 @pytest.mark.asyncio
@@ -571,54 +594,16 @@ async def test_posts_go_to_started_users_and_spare_admins(monkeypatch):
     sent, failed = await post_match_records(bot, [record])
     assert sent == 2
     assert failed == set()
-    assert [chat for chat, _text in bot.sent] == [11, 11, 400]
-    header, admin_card = [text for chat, text in bot.sent if chat == 11]
-    user_card = bot.sent[-1][1]
-    assert header == "Пересечения с прайсом: подходит 1, пограничных 0."
-    assert admin_card == format_match_card(record, for_admin=True)
-    assert user_card == format_match_card(record, for_admin=False)
-    assert "Подходит" in admin_card
-    assert "Категории" in admin_card
-    assert "Почему" not in admin_card
-    assert "Подходит" not in user_card
-    assert "Пограничный" not in user_card
-    assert "Почему" not in user_card
-    assert "Пересечения с прайсом" not in user_card
-    assert _callbacks(bot, 11) == ["pos_588845"]
-    assert _callbacks(bot, 400) == ["pos_588845"]
-    admin_markups = [markup for (chat, _text), markup in zip(bot.sent, bot.markups) if chat == 11 and markup]
-    user_markups = [markup for (chat, _text), markup in zip(bot.sent, bot.markups) if chat == 400 and markup]
-    assert len(admin_markups) == 1 and len(admin_markups[0].inline_keyboard) == 2
-    assert [button.text for button in admin_markups[0].inline_keyboard[1]] == ["Подходит", "Не подходит"]
-    assert admin_markups[0].inline_keyboard[1][0].callback_data.startswith("mf|588845|1|")
-    assert admin_markups[0].inline_keyboard[1][1].callback_data.startswith("mf|588845|0|")
-    assert len(user_markups) == 1 and len(user_markups[0].inline_keyboard) == 1
+    assert bot.sent == [(11, format_match_card(record)), (400, format_match_card(record))]
+    digest = content_hash(record)
+    callback = match_card_keyboard(588845, digest).inline_keyboard[0][0].callback_data
+    assert _callbacks(bot, 11) == [callback]
+    assert _callbacks(bot, 400) == [callback]
+    details_markup = match_card_keyboard(588845, digest, page=1, for_admin=True)
+    assert [button.text for button in details_markup.inline_keyboard[0]] == ["Подходит", "Не подходит"]
+    assert details_markup.inline_keyboard[0][0].callback_data.startswith("mf|588845|1|")
+    assert details_markup.inline_keyboard[-1][0].text == "← К конкурсному листу"
     assert _notices(bot) == []
-
-
-@pytest.mark.asyncio
-async def test_header_failure_notifies_once_and_does_not_mark(monkeypatch):
-    monkeypatch.setenv("ADMIN_IDS", "10")
-    monkeypatch.setattr(intersection_feed, "SEND_GAP_SECONDS", 0)
-    maker = await _prepare_memory_db()
-
-    class FailHeader(RecordingBot):
-        async def send_message(self, chat_id, text, reply_markup=None):
-            self.sent.append((int(chat_id), text))
-            if not text.startswith("⚠️"):
-                raise RuntimeError("telegram token=SECRET")
-
-    bot = FailHeader()
-    sent, failed = await post_match_records(bot, [_record(), _record(procedure_id=3)])
-    assert sent == 0
-    assert failed == {588845, 3}
-    notices = _notices(bot)
-    assert len(notices) == 1
-    assert "588845" in notices[0] and "3" in notices[0]
-    _assert_notice_is_safe(notices[0])
-    assert len(bot.sent) == 2
-    async with maker() as session:
-        assert await shown.known_keys(session, 10) == set()
 
 
 @pytest.mark.asyncio
@@ -628,9 +613,9 @@ async def test_card_failures_are_one_notice(monkeypatch):
     await _prepare_memory_db()
 
     class FailCards(RecordingBot):
-        async def send_message(self, chat_id, text, reply_markup=None):
+        async def send_message(self, chat_id, text, reply_markup=None, **options):
             self.sent.append((int(chat_id), text))
-            if text.startswith("Пересечения") or text.startswith("⚠️"):
+            if text.startswith("⚠️"):
                 return
             raise RuntimeError("card token=SECRET")
 
@@ -902,7 +887,7 @@ async def test_admin_notice_failure_is_not_retried(monkeypatch, caplog):
         def __init__(self):
             self.calls = 0
 
-        async def send_message(self, chat_id, text, reply_markup=None):
+        async def send_message(self, chat_id, text, reply_markup=None, **options):
             self.calls += 1
             raise RuntimeError("blocked")
 
@@ -989,7 +974,7 @@ class _MissingPriceBot:
         self.fail_delete = False
         self._next = 100
 
-    async def send_message(self, chat_id, text, reply_markup=None):
+    async def send_message(self, chat_id, text, reply_markup=None, **options):
         if int(chat_id) in self.fail_send:
             raise RuntimeError("blocked")
         self._next += 1

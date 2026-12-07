@@ -25,6 +25,7 @@ class MatchOffer(Base):
     content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     level: Mapped[str] = mapped_column(String(16), nullable=False)
     lines_json: Mapped[str] = mapped_column(Text, nullable=False)
+    card_json: Mapped[str | None] = mapped_column(Text)
     closeness: Mapped[float] = mapped_column(Float, nullable=False)
     in_scope_count: Mapped[int] = mapped_column(Integer, nullable=False)
     line_count: Mapped[int] = mapped_column(Integer, nullable=False)
