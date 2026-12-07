@@ -30,7 +30,10 @@ OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 
 def resolve_cache_dir() -> Path:
-    """Directory for new embedding and HTTP cache files: ``matching/cache``."""
+    """Use the deployment's persistent data volume when one is configured."""
+    volume = os.environ.get("DATA_DIR", "").strip()
+    if volume:
+        return Path(volume) / "matching-cache"
     return PACKAGE_DIR / "cache"
 
 
@@ -40,8 +43,7 @@ CACHE_DIR = resolve_cache_dir()
 def embedding_read_dir() -> Path:
     """Where an existing embedding cache is read from.
 
-    Runtime code now reads embeddings only from ``matching/cache`` (or a redirected
-    ``CACHE_DIR`` in tests). Legacy research notebooks are no longer consulted.
+    The cache directory is selected by ``resolve_cache_dir``.
     """
     return CACHE_DIR
 

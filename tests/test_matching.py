@@ -426,7 +426,16 @@ def test_embedder_reuses_cache_without_a_client(tmp_path, monkeypatch):
     assert embedder.api_calls == 0
 
 
-def test_embedder_reads_legacy_cache_and_does_not_write_it(tmp_path, monkeypatch):
+def test_cache_directory_uses_the_host_volume(tmp_path, monkeypatch):
+    from matching import config
+
+    monkeypatch.delenv("DATA_DIR", raising=False)
+    assert config.resolve_cache_dir() == config.PACKAGE_DIR / "cache"
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    assert config.resolve_cache_dir() == tmp_path / "matching-cache"
+
+
+def test_embedder_reads_only_configured_cache(tmp_path, monkeypatch):
     import matching.config as config
     import matching.embeddings as embeddings
 
