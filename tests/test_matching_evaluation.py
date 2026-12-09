@@ -6,10 +6,11 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 from langchain_openai import ChatOpenAI
+from openai import APIError
 
 from matching.evaluation import judge
 from matching.evaluation.__main__ import main
-from matching.evaluation.judge import Judge, Verdict, judge_input
+from matching.evaluation.judge import Judge, JudgeResponseError, Verdict, judge_input
 from matching.evaluation.live import apply_cascade
 from matching.evaluation.policy import Thresholds
 from matching.evaluation.report import Label, replay, upper_error_bound
@@ -84,12 +85,14 @@ def test_structured_proxy_request_uses_pydantic_and_rejects_unknown_sku(monkeypa
         assert request.url.path == "/v1/chat/completions"
         body = json.loads(request.content)
         payloads.append(body)
-        return httpx.Response(200, json={
+        return httpx.Response(200, headers={"x-request-id": "proxy-test", "x-cost-rub": "0.99"}, json={
             "id": "test", "object": "chat.completion", "created": 1, "model": body["model"],
             "choices": [{"index": 0, "finish_reason": "stop", "message": {
                 "role": "assistant", "content": accept().model_copy(update={"candidate_id": response_id}).model_dump_json(),
             }}],
-            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5, "cost_rub": 0.0012,
+                      "prompt_tokens_details": {"cached_tokens": 1},
+                      "completion_tokens_details": {"reasoning_tokens": 1}},
         })
 
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
@@ -100,12 +103,65 @@ def test_structured_proxy_request_uses_pydantic_and_rejects_unknown_sku(monkeypa
         checker = Judge()
         verdict, usage = checker.evaluate(judge_input(position(0.7)))
         assert verdict == accept()
-        assert usage["total_tokens"] == 5
+        assert usage == {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5,
+                         "cache_read_tokens": 1, "reasoning_tokens": 1,
+                         "cost_rub": "0.0012", "request_id": "proxy-test"}
         assert payloads[0]["response_format"]["type"] == "json_schema"
+        assert payloads[0]["max_completion_tokens"] == 4096
         assert "primary_score" not in payloads[0]["messages"][-1]["content"]
         response_id = "outside-input"
-        with pytest.raises(ValueError, match="unknown SKU"):
+        with pytest.raises(JudgeResponseError, match="unknown SKU") as error:
             checker.evaluate(judge_input(position(0.7)))
+        assert error.value.usage == usage
+
+
+def test_paid_invalid_and_length_responses_are_audited_once_per_request(tmp_path, monkeypatch, capsys):
+    outcomes = iter(("length", "invalid", "ok", "api_error"))
+
+    def handler(request):
+        outcome = next(outcomes)
+        headers = {"x-request-id": f"request-{outcome}", "x-cost-rub": "0.13"}
+        if outcome == "api_error":
+            return httpx.Response(503, headers={"x-request-id": "request-api_error"}, json={"error": "unavailable"})
+        body = accept().model_dump_json() if outcome == "ok" else '{"profile":"fit"}'
+        return httpx.Response(200, headers=headers, json={
+            "id": "test", "object": "chat.completion", "created": 1, "model": "gpt-5-mini",
+            "choices": [{"index": 0, "finish_reason": "length" if outcome == "length" else "stop",
+                         "message": {"role": "assistant", "content": body}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 7, "total_tokens": 10,
+                      "completion_tokens_details": {"reasoning_tokens": 5}},
+        })
+
+    path = tmp_path / "eval.db"
+    line = position(0.8)
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.setattr(judge, "OPENAI_API_KEY", "test-key")
+        import langchain_openai
+
+        monkeypatch.setattr(langchain_openai, "ChatOpenAI", lambda **kwargs: ChatOpenAI(http_client=client, **kwargs))
+        cache = JudgeCache(path, 4, source="live")
+        for expected in ("length", "invalid"):
+            with pytest.raises(JudgeResponseError) as error:
+                cache.get(line, "price", "rules", call=True)
+            assert error.value.status == expected
+        assert cache.get(line, "price", "rules", call=True) == accept()
+        assert cache.get(line, "price", "rules", call=True) == accept()
+        with pytest.raises(APIError):
+            cache.get(line, "price", "new-rules", call=True)
+        assert cache.get(line, "price", "another-version", call=True) is None
+    with connect(path, readonly=True) as db:
+        assert db.execute("SELECT count(*) FROM judgements").fetchone()[0] == 1
+        rows = db.execute("SELECT status, usage FROM judge_attempts ORDER BY id").fetchall()
+        assert [status for status, _ in rows] == ["length", "invalid", "ok", "provider_error"]
+        assert json.loads(rows[0][1])["request_id"] == "request-length"
+        assert json.loads(rows[-1][1]) == {"request_id": "request-api_error"}
+
+    assert main(["--database", str(path), "usage"]) == 0
+    [summary] = json.loads(capsys.readouterr().out)["groups"]
+    assert summary["reported_cost_rub"] == "0.39"
+    assert summary["attempts_without_cost"] == summary["attempts_without_token_counts"] == 1
+    assert summary["source"] == "live"
+    assert (summary["input_tokens"], summary["output_tokens"], summary["reasoning_tokens"]) == (9, 21, 15)
 
 
 def test_replay_measures_missed_positions_and_validates_black_risk():

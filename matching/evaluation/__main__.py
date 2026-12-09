@@ -17,7 +17,7 @@ from openai import APIError
 
 from matching.evaluation.policy import Thresholds, canonical_json, digest, storage_path
 from matching.evaluation.report import Label, replay
-from matching.evaluation.store import JudgeCache, connect, snapshot_rows
+from matching.evaluation.store import JudgeCache, connect, snapshot_rows, usage_report
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--database", type=Path, default=storage_path())
     parser.add_argument("--from", dest="start", type=date_argument, default=str(today - timedelta(days=28)))
-    parser.add_argument("--to", dest="end", type=date_argument, default=str(today))
+    parser.add_argument("--to", dest="end", type=date_argument)
     parser.add_argument("--sample", type=int, default=0, help="Seeded random sample of full procedures (0 = all)")
     parser.add_argument("--seed", type=int, default=1)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -157,8 +157,20 @@ def main(argv: list[str] | None = None) -> int:
     reporting.add_argument("--min-precision", type=float, default=0.95)
     reporting.add_argument("--max-unique", type=int, default=200)
     reporting.add_argument("--output", type=Path)
+    commands.add_parser("usage", help="summarize recorded LLM tokens and actual reported cost in RUB")
     args = parser.parse_args(argv)
+    if args.end is None:
+        args.end = date_argument(str(today + timedelta(days=int(args.command == "usage"))))
     try:
+        if args.command == "usage":
+            if args.start >= args.end:
+                raise ValueError("a non-empty date window is required")
+            start, end = [datetime.combine(value.date(), time.min, timezone.utc).isoformat(timespec="microseconds")
+                          for value in (args.start, args.end)]
+            result = {"from_utc": start, "to_exclusive_utc": end,
+                      "groups": usage_report(args.database, start, end)}
+            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0
         cohort = load_cohort(args)
         if args.command == "snapshot":
             with args.output.open("w", encoding="utf-8") if args.output else nullcontext(stdout) as out:

@@ -3,21 +3,26 @@
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 import sqlite3
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Iterator
 
+from openai import APIError
+
 from matching.catalog import price_fingerprint
 from matching.config import EMBED_MODEL
-from matching.evaluation.judge import Judge, Verdict, judge_input
+from matching.evaluation.judge import Judge, JudgeResponseError, Verdict, error_usage, judge_input
 from matching.evaluation.policy import canonical_json, digest
 
 EVIDENCE_VERSION = "positional-v1"
 RETENTION_DAYS = 90
+logger = logging.getLogger(__name__)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
     id TEXT PRIMARY KEY,
@@ -41,6 +46,19 @@ CREATE TABLE IF NOT EXISTS judgements (
     payload TEXT NOT NULL,
     usage TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS judge_attempts (
+    id INTEGER PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    cache_key TEXT NOT NULL,
+    model TEXT NOT NULL,
+    version TEXT NOT NULL,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    usage TEXT NOT NULL,
+    error TEXT
+);
+CREATE INDEX IF NOT EXISTS judge_attempts_started_at ON judge_attempts (started_at);
 """
 
 
@@ -131,11 +149,47 @@ def snapshot_rows(db: sqlite3.Connection, start: str, end: str) -> Iterator[dict
                    **json.loads(payload))
 
 
+def usage_report(path: Path, start: str, end: str) -> list[dict]:
+    """Sum actual provider charges, leaving requests with unknown cost visible."""
+    token_fields = ("input_tokens", "output_tokens", "total_tokens", "cache_read_tokens", "reasoning_tokens")
+    groups = {}
+    with connect(path, readonly=True) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'judge_attempts'").fetchone():
+            return []
+        rows = db.execute(
+            "SELECT source, model, status, usage FROM judge_attempts WHERE started_at >= ? AND started_at < ?",
+            (start, end),
+        )
+        for source, model, status, raw in rows:
+            summary = groups.setdefault((source, model), {
+                "source": source, "model": model, "attempts": 0, "statuses": {},
+                **dict.fromkeys(token_fields, 0), "attempts_without_token_counts": 0,
+                "attempts_without_cost": 0, "reported_cost_rub": Decimal(0),
+            })
+            usage = json.loads(raw)
+            summary["attempts"] += 1
+            summary["statuses"][status] = summary["statuses"].get(status, 0) + 1
+            for key in token_fields:
+                summary[key] += usage.get(key, 0)
+            summary["attempts_without_token_counts"] += not {"input_tokens", "output_tokens"} <= usage.keys()
+            if "cost_rub" in usage:
+                summary["reported_cost_rub"] += Decimal(usage["cost_rub"])
+            else:
+                summary["attempts_without_cost"] += 1
+    output = []
+    for _, summary in sorted(groups.items()):
+        cost = summary["reported_cost_rub"]
+        summary["reported_cost_rub"] = str(cost) if summary["attempts_without_cost"] < summary["attempts"] else None
+        output.append(summary)
+    return output
+
+
 class JudgeCache:
-    def __init__(self, path: Path, limit: int) -> None:
+    def __init__(self, path: Path, limit: int, *, source: str = "evaluation") -> None:
         self.path = path
         self.remaining = limit
         self.judge = Judge()
+        self.source = source
 
     def key(self, line: dict, fingerprint: str, rules: str) -> str:
         return self.judge.key(judge_input(line), fingerprint, rules)
@@ -145,16 +199,46 @@ class JudgeCache:
         key = self.judge.key(payload, fingerprint, rules)
         with connect(self.path, readonly=not call) as db:
             row = db.execute("SELECT payload FROM judgements WHERE key = ?", (key,)).fetchone()
-        if row:
-            return Verdict.model_validate_json(row[0])
-        if not call or self.remaining <= 0:
-            return None
+            if row:
+                return Verdict.model_validate_json(row[0])
+            if not call or self.remaining <= 0:
+                return None
+            attempt_id = db.execute(
+                "INSERT INTO judge_attempts (started_at, cache_key, model, version, source, status, usage) "
+                "VALUES (?, ?, ?, ?, ?, 'started', '{}')",
+                (datetime.now(timezone.utc).isoformat(timespec="microseconds"), key, self.judge.model,
+                 self.judge.version, self.source),
+            ).lastrowid
         self.remaining -= 1
-        verdict, usage = self.judge.evaluate(payload)
+        try:
+            verdict, usage = self.judge.evaluate(payload)
+        except JudgeResponseError as exc:
+            self._finish(attempt_id, key, exc.status, exc.usage, error=type(exc).__name__)
+            raise
+        except APIError as exc:
+            self._finish(attempt_id, key, "provider_error", error_usage(exc), error=type(exc).__name__)
+            raise
+        except Exception as exc:
+            self._finish(attempt_id, key, "error", {}, error=type(exc).__name__)
+            raise
+        self._finish(attempt_id, key, "ok", usage, verdict=verdict)
+        return verdict
+
+    def _finish(self, attempt_id: int, key: str, status: str, usage: dict, *,
+                error: str | None = None, verdict: Verdict | None = None) -> None:
+        now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        raw = canonical_json(usage)
         with connect(self.path) as db:
             db.execute(
-                "INSERT OR IGNORE INTO judgements VALUES (?, ?, ?, ?, ?, ?)",
-                (key, datetime.now(timezone.utc).isoformat(timespec="microseconds"), self.judge.model,
-                 self.judge.version, verdict.model_dump_json(), canonical_json(usage)),
+                "UPDATE judge_attempts SET finished_at = ?, status = ?, usage = ?, error = ? WHERE id = ?",
+                (now, status, raw, error, attempt_id),
             )
-        return verdict
+            if verdict is not None:
+                db.execute(
+                    "INSERT OR IGNORE INTO judgements VALUES (?, ?, ?, ?, ?, ?)",
+                    (key, now, self.judge.model, self.judge.version, verdict.model_dump_json(), raw),
+                )
+        logger.info("judge attempt source=%s model=%s status=%s input_tokens=%s output_tokens=%s "
+                    "reasoning_tokens=%s cost_rub=%s", self.source, self.judge.model, status,
+                    usage.get("input_tokens"), usage.get("output_tokens"), usage.get("reasoning_tokens"),
+                    usage.get("cost_rub"))

@@ -389,7 +389,7 @@ def _evaluate_batch(decisions: list[dict], errors: set[int], fingerprint: str, r
     if budget < 1:
         raise ValueError("MATCH_JUDGE_CALLS_PER_POLL must be positive")
     valid = [item for item in decisions if item["procedure_id"] not in errors]
-    records, retry = apply_cascade(valid, thresholds, JudgeCache(path, budget),
+    records, retry = apply_cascade(valid, thresholds, JudgeCache(path, budget, source="live"),
                                    fingerprint=fingerprint, rules=snapshot_rules(rules))
     if price_fingerprint(price) != fingerprint:
         raise ValueError("price changed during model review; retry with the new catalogue")
