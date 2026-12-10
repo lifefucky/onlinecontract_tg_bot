@@ -17,6 +17,7 @@ from openai import APIError
 
 from matching.evaluation.policy import Thresholds, canonical_json, digest, storage_path
 from matching.evaluation.report import Label, replay
+from matching.evaluation.runtime import matcher_start_history
 from matching.evaluation.store import JudgeCache, connect, snapshot_rows, usage_report
 
 logger = logging.getLogger(__name__)
@@ -158,10 +159,18 @@ def main(argv: list[str] | None = None) -> int:
     reporting.add_argument("--max-unique", type=int, default=200)
     reporting.add_argument("--output", type=Path)
     commands.add_parser("usage", help="summarize recorded LLM tokens and actual reported cost in RUB")
+    runtime = commands.add_parser("runtime", help="show recent live matcher launches and effective configuration")
+    runtime.add_argument("--limit", type=int, default=20)
     args = parser.parse_args(argv)
     if args.end is None:
         args.end = date_argument(str(today + timedelta(days=int(args.command == "usage"))))
     try:
+        if args.command == "runtime":
+            if args.limit < 1:
+                raise ValueError("--limit must be positive")
+            result = matcher_start_history(args.database, args.limit)
+            print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0
         if args.command == "usage":
             if args.start >= args.end:
                 raise ValueError("a non-empty date window is required")

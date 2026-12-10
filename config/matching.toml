@@ -1,0 +1,5 @@
+schema_version = 1
+mode = "cascade"
+gray = 0.430
+black = 0.794
+calls_per_poll = 3

@@ -8,6 +8,7 @@ import logging
 import time
 from collections.abc import Iterable
 from datetime import date, datetime, timezone
+from html import escape
 from os import environ
 from uuid import uuid4
 
@@ -19,6 +20,7 @@ from db.repositories import kv, labels, shown, users
 from db.session import get_session_maker
 from jobs.embed_lock import catalog_embed_lock
 from jobs.match_cards import BUCKET_FIT, BUCKET_TITLE, content_hash, format_match_card, match_card_keyboard
+from matching.evaluation.policy import DELIVERY_POLICY_PATH, DeliveryPolicy, load_delivery_policy
 from misc.admins import get_admin_ids
 from misc.load_env import load_project_env
 
@@ -179,7 +181,7 @@ def _id_text(procedure_ids: set[int]) -> str:
     return ", ".join(str(procedure_id) for procedure_id in sorted(procedure_ids))
 
 
-async def notify_match_admins(bot: Bot, text: str) -> None:
+async def notify_match_admins(bot: Bot, text: str) -> bool:
     """Send one short failure note to every admin.
 
     ``text`` is Russian and must not include a traceback, token, or API key.
@@ -189,17 +191,20 @@ async def notify_match_admins(bot: Bot, text: str) -> None:
         admin_ids = sorted(get_admin_ids())
     except Exception:
         logger.exception("match poll admin notice skipped: ADMIN_IDS is unreadable")
-        return
+        return False
     if not admin_ids:
         logger.info("match poll admin notice skipped: ADMIN_IDS is empty")
-        return
+        return False
     notice = f"⚠️ {text}"
     logger.info("match poll admin notice: %s", text)
+    delivered = False
     for admin_id in admin_ids:
         try:
             await bot.send_message(admin_id, notice)
+            delivered = True
         except Exception:
             logger.exception("match poll admin notice failed chat=%s", admin_id)
+    return delivered
 
 
 def _missing_notice_rows(payload: object) -> list[dict[str, int]]:
@@ -361,15 +366,15 @@ def _match_procedures(procedures: list[dict]) -> tuple[list[dict], list[dict], s
     return fit, borderline, errors, decisions
 
 
-def _evaluate_batch(decisions: list[dict], errors: set[int], fingerprint: str, rules: str):
+def _evaluate_batch(decisions: list[dict], errors: set[int], fingerprint: str, rules: str, policy: DeliveryPolicy):
     from pathlib import Path
 
     from matching.catalog import find_price_xls, price_fingerprint
     from matching.evaluation.live import apply_cascade
-    from matching.evaluation.policy import Thresholds, storage_path
+    from matching.evaluation.policy import storage_path
     from matching.evaluation.store import JudgeCache, archive_catalog, save_snapshots, snapshot_rules
 
-    thresholds = Thresholds.from_env()
+    thresholds = policy.thresholds
     if not decisions:
         return None
     path = storage_path()
@@ -385,9 +390,8 @@ def _evaluate_batch(decisions: list[dict], errors: set[int], fingerprint: str, r
             raise
     if thresholds is None:
         return None
-    budget = int(environ.get("MATCH_JUDGE_CALLS_PER_POLL", "3"))
-    if budget < 1:
-        raise ValueError("MATCH_JUDGE_CALLS_PER_POLL must be positive")
+    budget = policy.calls_per_poll
+    assert budget is not None
     valid = [item for item in decisions if item["procedure_id"] not in errors]
     records, retry = apply_cascade(valid, thresholds, JudgeCache(path, budget, source="live"),
                                    fingerprint=fingerprint, rules=snapshot_rules(rules))
@@ -633,8 +637,10 @@ async def post_match_records(bot: Bot, records: list[dict]) -> tuple[int, set[in
     return sent, failed
 
 
-async def poll_new_matches(bot: Bot) -> int:
+async def poll_new_matches(bot: Bot, *, policy: DeliveryPolicy | None = None) -> int:
     """Classify new sheets, and the whole active list when the price or the rules changed."""
+    if policy is None:
+        policy = load_delivery_policy(DELIVERY_POLICY_PATH)
     if not await match_recipient_ids():
         logger.info("match poll skipped: nobody to notify")
         return 0
@@ -716,7 +722,7 @@ async def poll_new_matches(bot: Bot) -> int:
         # Same lock as the owner's «Посчитать» button: that call rewrites the embedding cache.
         async with catalog_embed_lock:
             fit, borderline, position_errors, decisions = await asyncio.to_thread(_match_procedures, fresh)
-        evaluation = await asyncio.to_thread(_evaluate_batch, decisions, position_errors, fingerprint, rules)
+        evaluation = await asyncio.to_thread(_evaluate_batch, decisions, position_errors, fingerprint, rules, policy)
     except (Exception, SystemExit) as exc:
         logger.exception("match poll failed while matching")
         from matching.errors import CatalogEmbedRequired
@@ -742,7 +748,8 @@ async def poll_new_matches(bot: Bot) -> int:
             f"Не удалось скачать позиции для процедур: {_id_text(set(position_errors))}.",
         )
     records, pending = evaluation if evaluation is not None else (fit + borderline, set())
-    logger.info("match poll intersections=%s awaiting_model=%s", len(records), len(pending))
+    logger.info("match poll intersections=%s awaiting_model=%s policy_version=%s",
+                len(records), len(pending), policy.version)
     sent, post_failed = await post_match_records(bot, records)
     failed = position_errors | post_failed | pending
     await _write_seen(next_seen_ids(current, failed))
@@ -753,14 +760,31 @@ async def poll_new_matches(bot: Bot) -> int:
 
 async def match_poll_loop(bot: Bot) -> None:
     """Check for new sheets soon after start, then every interval, until the task is cancelled."""
+    from matching.evaluation.runtime import record_matcher_start
+
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     interval = match_poll_interval_seconds()
     logger.info("match poll every %s min", interval / 60)
+    startup = None
+    policy = None
+    pause_notified = False
     while True:
         started = time.monotonic()
         try:
-            await poll_new_matches(bot)
+            if startup is None:
+                startup, policy = await asyncio.to_thread(record_matcher_start)
+            if policy is not None:
+                await poll_new_matches(bot, policy=policy)
+            elif not pause_notified:
+                previous = startup["previous"] or {}
+                revision = previous.get("revision") or previous.get("policy_version")
+                version = f" ({escape(revision[:12])})" if revision else ""
+                pause_notified = await notify_match_admins(
+                    bot, f"Рассылка приостановлена. {escape(startup['configuration_error'])}. "
+                    f"Восстановите последнюю рабочую версию config/matching.toml{version} и разверните её. "
+                    "Журнал: python -m matching.evaluation runtime --limit 1",
+                )
         except asyncio.CancelledError:
             raise
         except Exception:

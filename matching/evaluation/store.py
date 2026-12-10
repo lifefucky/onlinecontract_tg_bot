@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS judge_attempts (
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS judge_attempts_started_at ON judge_attempts (started_at);
+CREATE TABLE IF NOT EXISTS matcher_starts (
+    id INTEGER PRIMARY KEY,
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL
+);
 """
 
 

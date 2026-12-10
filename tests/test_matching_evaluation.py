@@ -8,7 +8,7 @@ import pytest
 from langchain_openai import ChatOpenAI
 from openai import APIError
 
-from matching.evaluation import judge
+from matching.evaluation import judge, runtime
 from matching.evaluation.__main__ import main
 from matching.evaluation.judge import Judge, JudgeResponseError, Verdict, judge_input
 from matching.evaluation.live import apply_cascade
@@ -43,6 +43,58 @@ def test_routes_on_boundaries_conflicts_and_unscored_positions():
     assert Thresholds(0.6).route(position(1)) == "judge"
     with pytest.raises(ValueError):
         Thresholds(0.6, 0.6)
+
+
+def test_matcher_startup_uses_versioned_policy_without_threshold_env(tmp_path, monkeypatch, capsys, caplog):
+    db = tmp_path / "eval.db"
+    policy_file = tmp_path / "matching.toml"
+    monkeypatch.setattr(runtime, "storage_path", lambda: db)
+    monkeypatch.setattr(runtime, "DELIVERY_POLICY_PATH", policy_file)
+    for key in runtime.ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
+    missing, policy = runtime.record_matcher_start()
+    assert missing["state"] == "paused" and policy is None
+
+    raw = 'schema_version = 1\nmode = "cascade"\ngray = 0.430\nblack = 0.794\ncalls_per_poll = 3\n'
+    policy_file.write_text(raw)
+    first, policy = runtime.record_matcher_start()
+    assert first["state"] == "cascade" and policy.thresholds == Thresholds(0.43, 0.794)
+    assert first["judge_calls_per_poll"] == 3 and first["policy_version"] == policy.version
+    assert first["ignored_environment"]["MATCH_GRAY_THRESHOLD"] == {"source": "missing", "state": "missing"}
+
+    monkeypatch.setenv("MATCH_GRAY_THRESHOLD", "0.95")
+    monkeypatch.setenv("MATCH_CASCADE_MODE", "legacy")
+    before, again = runtime.record_matcher_start()
+    assert again == policy
+    assert before["ignored_environment"]["MATCH_GRAY_THRESHOLD"] == {"source": "process", "state": "set"}
+
+    policy_file.write_text('invalid-private-text [')
+    invalid, policy = runtime.record_matcher_start()
+    assert policy is None and invalid["reason"] == "invalid_policy"
+    assert invalid["previous"]["policy_version"] == first["policy_version"]
+    assert "invalid-private-text" not in caplog.text
+
+    assert main(["--database", str(db), "runtime", "--limit", "2"]) == 0
+    assert json.loads(capsys.readouterr().out) == [invalid, before]
+
+    policy_file.write_text('schema_version = 1\nmode = "legacy"\n')
+    legacy, policy = runtime.record_matcher_start()
+    assert legacy["state"] == "legacy" and policy.thresholds is None
+
+
+def test_pending_positions_are_kept_for_retry_without_appearing_in_card(tmp_path, monkeypatch):
+    monkeypatch.setattr(Judge, "evaluate", lambda self, payload: (accept(), {}))
+    records = [snapshot(1, [position(0.7), position(0.7, name="Ожидает LLM")])]
+    outcomes, retry = apply_cascade(
+        records, Thresholds(0.6, 0.9), JudgeCache(tmp_path / "eval.db", 1),
+        fingerprint="price", rules="rules",
+    )
+    assert retry == {1}
+    [card] = outcomes
+    assert card["in_scope"] == 1
+    assert [line["tender_name"] for line in card["lines"] if line["relation"] == "in_scope"] == ["Мыло жидкое"]
+    assert card["lines"][1]["relation"] == "out_of_scope"
 
 
 def test_snapshot_replay_preserves_price_and_version_order(tmp_path):

@@ -33,6 +33,7 @@ from jobs.intersection_feed import (
     select_unseen,
 )
 from jobs.match_cards import content_hash, format_match_card, format_match_details, match_card_keyboard
+from matching.evaluation import runtime
 from tgbot.user import on_match_view
 
 
@@ -69,6 +70,17 @@ async def session():
     async with maker() as db_session:
         yield db_session
         await db_session.commit()
+
+
+@pytest.fixture
+def matcher_runtime_db(tmp_path, monkeypatch):
+    for key in runtime.ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(runtime, "storage_path", lambda: tmp_path / "evaluation.sqlite3")
+    config = tmp_path / "matching.toml"
+    config.write_text('schema_version = 1\nmode = "legacy"\n')
+    monkeypatch.setattr(runtime, "DELIVERY_POLICY_PATH", config)
+    return config
 
 
 def _record(**overrides):
@@ -844,12 +856,12 @@ async def test_poll_notifies_when_snapshot_is_unreadable(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_match_poll_loop_notifies_on_unexpected_error(monkeypatch):
+async def test_match_poll_loop_notifies_on_unexpected_error(monkeypatch, matcher_runtime_db):
     monkeypatch.setenv("ADMIN_IDS", "42")
     monkeypatch.setattr(intersection_feed, "match_poll_interval_seconds", lambda: 0)
     calls = {"n": 0}
 
-    async def poll(_bot):
+    async def poll(_bot, *, policy=None):
         calls["n"] += 1
         if calls["n"] == 1:
             raise RuntimeError("boom token=SECRET")
@@ -866,10 +878,10 @@ async def test_match_poll_loop_notifies_on_unexpected_error(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_match_poll_loop_stays_quiet_on_cancel(monkeypatch):
+async def test_match_poll_loop_stays_quiet_on_cancel(monkeypatch, matcher_runtime_db):
     monkeypatch.setattr(intersection_feed, "match_poll_interval_seconds", lambda: 0)
 
-    async def poll(_bot):
+    async def poll(_bot, *, policy=None):
         raise asyncio.CancelledError()
 
     monkeypatch.setattr(intersection_feed, "poll_new_matches", poll)
@@ -877,6 +889,25 @@ async def test_match_poll_loop_stays_quiet_on_cancel(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await match_poll_loop(bot)
     assert bot.sent == []
+
+
+@pytest.mark.asyncio
+async def test_match_poll_loop_pauses_delivery_on_missing_policy_with_empty_history(monkeypatch, matcher_runtime_db):
+    matcher_runtime_db.unlink()
+    notices = []
+
+    async def poll(_bot, *, policy=None):
+        pytest.fail("ordinary feed must stay paused")
+
+    async def notify(_bot, text):
+        notices.append(text)
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(intersection_feed, "poll_new_matches", poll)
+    monkeypatch.setattr(intersection_feed, "notify_match_admins", notify)
+    with pytest.raises(asyncio.CancelledError):
+        await match_poll_loop(RecordingBot())
+    assert len(notices) == 1 and "приостановлена" in notices[0]
 
 
 @pytest.mark.asyncio

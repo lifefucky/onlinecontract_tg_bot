@@ -54,7 +54,7 @@ def apply_cascade(
             if candidate:
                 line.update(relation="in_scope", category=candidate["category"], similar=[candidate["name"]],
                             profile="fit", sku_match="match", sku_differences=[], sku_missing=[])
-            elif state in {"review", "pending"}:
+            elif state == "review":
                 candidate = line["candidates"][0]
                 line.update(relation="in_scope", category=candidate["category"], similar=[candidate["name"]],
                             profile="review", sku_match="review", sku_differences=candidate["differences"],
