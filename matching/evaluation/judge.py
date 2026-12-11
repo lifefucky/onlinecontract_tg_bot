@@ -17,8 +17,14 @@ from matching.product_match import describe_product, product_line
 
 PROMPT_VERSION = "v2"
 SCHEMA_VERSION = "2"
-DEFAULT_MODEL = "openai/gpt-5.4-mini"
+DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
+FALLBACK_MODEL = "google/gemini-3.1-flash-lite"
 MAX_OUTPUT_TOKENS = 4096
+
+
+def configured_models() -> tuple[str, str | None]:
+    primary = os.environ.get("MATCH_JUDGE_MODEL") or DEFAULT_MODEL
+    return primary, FALLBACK_MODEL if primary == DEFAULT_MODEL else None
 
 
 class JudgeResponseError(ValueError):
@@ -105,16 +111,16 @@ def judge_input(line: dict) -> JudgeInput:
 
 
 class Judge:
-    def __init__(self) -> None:
-        self.model = os.environ.get("MATCH_JUDGE_MODEL") or DEFAULT_MODEL
+    def __init__(self, model: str | None = None) -> None:
+        self.model = model or configured_models()[0]
         self.prompt_dir = Path(__file__).parent / "prompts" / PROMPT_VERSION
         self.system = (self.prompt_dir / "system.txt").read_text(encoding="utf-8")
         self.examples = json.loads((self.prompt_dir / "examples.json").read_text(encoding="utf-8"))
         self.version = digest([PROMPT_VERSION, SCHEMA_VERSION, self.system, self.examples, self.model, OPENAI_BASE_URL])
         self.chain = None
 
-    def key(self, payload: JudgeInput, fingerprint: str, rules: str) -> str:
-        return digest([self.version, fingerprint, rules, payload.model_dump()])
+    def key(self, payload: JudgeInput, fingerprint: str, rules: str, *, version: str | None = None) -> str:
+        return digest([version or self.version, fingerprint, rules, payload.model_dump()])
 
     def evaluate(self, payload: JudgeInput) -> tuple[Verdict, dict]:
         if self.chain is None:
@@ -139,6 +145,9 @@ class Judge:
             raise JudgeResponseError("length", "the model reached its output limit", error_usage(exc)) from None
         except ContentFilterFinishReasonError as exc:
             raise JudgeResponseError("filtered", "the model response was filtered", error_usage(exc)) from None
+        except (json.JSONDecodeError, AttributeError, IndexError, KeyError, TypeError) as exc:
+            # A malformed completion can fail inside the SDK before it builds a message.
+            raise JudgeResponseError("invalid", "the provider returned a malformed completion", error_usage(exc)) from None
         metadata = response.response_metadata
         usage = response_usage(metadata.get("token_usage") or {}, metadata.get("headers") or {})
         try:

@@ -60,6 +60,7 @@ def test_matcher_startup_uses_versioned_policy_without_threshold_env(tmp_path, m
     monkeypatch.setattr(runtime, "DELIVERY_POLICY_PATH", policy_file)
     for key in runtime.ENV_KEYS:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("MATCH_JUDGE_MODEL", raising=False)
 
     missing, policy = runtime.record_matcher_start()
     assert missing["state"] == "paused" and policy is None
@@ -69,6 +70,7 @@ def test_matcher_startup_uses_versioned_policy_without_threshold_env(tmp_path, m
     first, policy = runtime.record_matcher_start()
     assert first["state"] == "cascade" and policy.thresholds == Thresholds(0.43, 0.794)
     assert first["judge_calls_per_poll"] == 3 and first["policy_version"] == policy.version
+    assert first["judge_models"] == {"primary": judge.DEFAULT_MODEL, "fallback": judge.FALLBACK_MODEL}
     assert first["ignored_environment"]["MATCH_GRAY_THRESHOLD"] == {"source": "missing", "state": "missing"}
 
     monkeypatch.setenv("MATCH_GRAY_THRESHOLD", "0.95")
@@ -215,6 +217,7 @@ def test_structured_proxy_request_uses_pydantic_and_rejects_unknown_sku(monkeypa
 
 
 def test_paid_invalid_and_length_responses_are_audited_once_per_request(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("MATCH_JUDGE_MODEL", "openai/gpt-5.4-mini")
     outcomes = iter(("length", "invalid", "ok", "api_error"))
 
     def handler(request):
@@ -261,6 +264,95 @@ def test_paid_invalid_and_length_responses_are_audited_once_per_request(tmp_path
     assert summary["attempts_without_cost"] == summary["attempts_without_token_counts"] == 1
     assert summary["source"] == "live"
     assert (summary["input_tokens"], summary["output_tokens"], summary["reasoning_tokens"]) == (9, 21, 15)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "gateway_timeout", "length", "invalid", "non_json", "empty_completion"])
+def test_fallback_reuses_request_and_caches_actual_model(tmp_path, monkeypatch, failure):
+    path = tmp_path / "eval.db"
+    payloads = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        payloads.append(payload)
+        model = payload["model"]
+        if model == judge.DEFAULT_MODEL:
+            if failure == "timeout":
+                raise httpx.ReadTimeout("provider timed out", request=request)
+            if failure == "gateway_timeout":
+                return httpx.Response(504, json={"error": "gateway timeout"})
+            if failure == "non_json":
+                return httpx.Response(200, headers={"Content-Type": "application/json"}, content=b"{")
+            if failure == "empty_completion":
+                return httpx.Response(200, json={"choices": []})
+            finish = "length" if failure == "length" else "stop"
+            content = accept().model_copy(update={"candidate_id": "unknown"}).model_dump_json()
+        else:
+            finish, content = "stop", accept().model_dump_json()
+        return httpx.Response(200, headers={"x-cost-rub": "0.01"}, json={
+            "id": "test", "object": "chat.completion", "created": 1, "model": model,
+            "choices": [{"index": 0, "finish_reason": finish, "message": {"role": "assistant", "content": content}}],
+        })
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        monkeypatch.delenv("MATCH_JUDGE_MODEL", raising=False)
+        monkeypatch.setattr(judge, "OPENAI_API_KEY", "test-key")
+        monkeypatch.setattr("langchain_openai.ChatOpenAI", lambda **kwargs: ChatOpenAI(http_client=client, **kwargs))
+        cache = JudgeCache(path, 2, source="live")
+        line = position(0.7)
+        assert cache.get(line, "price", "rules", call=True) == accept()
+        assert cache.remaining == 0
+        assert JudgeCache(path, 0).get(line, "price", "rules", call=False) == accept()
+
+    first, second = payloads
+    assert [first.pop("model"), second.pop("model")] == [judge.DEFAULT_MODEL, judge.FALLBACK_MODEL]
+    assert first == second
+    expected_status = {"gateway_timeout": "timeout", "non_json": "invalid", "empty_completion": "invalid"}.get(
+        failure, failure,
+    )
+    with connect(path, readonly=True) as db:
+        assert db.execute("SELECT model, status FROM judge_attempts ORDER BY id").fetchall() == [
+            (judge.DEFAULT_MODEL, expected_status), (judge.FALLBACK_MODEL, "ok"),
+        ]
+        [stored] = db.execute("SELECT key, model FROM judgements").fetchall()
+        assert stored == (cache.key(line, "price", "rules"), judge.FALLBACK_MODEL)
+
+
+def test_fallback_resumes_on_next_poll_after_primary_spends_last_attempt(tmp_path, monkeypatch):
+    monkeypatch.delenv("MATCH_JUDGE_MODEL", raising=False)
+    models = []
+
+    def evaluate(self, payload):
+        models.append(self.model)
+        if self.model == judge.DEFAULT_MODEL:
+            raise JudgeResponseError("length", "truncated", {})
+        return Verdict(decision="не подходит", candidate_id=None, reason="Разное назначение"), {}
+
+    monkeypatch.setattr(Judge, "evaluate", evaluate)
+    path = tmp_path / "eval.db"
+    results = [snapshot(1, [position(0.7)])]
+    args = {"fingerprint": "price", "rules": "rules"}
+    thresholds = Thresholds(0.6, 0.9)
+    assert apply_cascade(results, thresholds, JudgeCache(path, 1, source="live"), **args) == ([], {1})
+    assert models == [judge.DEFAULT_MODEL]
+    assert apply_cascade(results, thresholds, JudgeCache(path, 1, source="live"), **args) == ([], set())
+    assert apply_cascade(results, thresholds, JudgeCache(path, 0, source="live"), **args) == ([], set())
+    assert models == [judge.DEFAULT_MODEL, judge.FALLBACK_MODEL]
+
+
+def test_cascade_does_not_fallback_after_unrelated_provider_failure(tmp_path, monkeypatch):
+    monkeypatch.delenv("MATCH_JUDGE_MODEL", raising=False)
+    request = httpx.Request("POST", "https://example.test")
+    seen = []
+
+    def evaluate(self, payload):
+        seen.append(self.model)
+        raise APIError("provider unavailable", request, body=None)
+
+    monkeypatch.setattr(Judge, "evaluate", evaluate)
+    cache = JudgeCache(tmp_path / "eval.db", 3, source="live")
+    assert apply_cascade([snapshot(1, [position(0.7)])], Thresholds(0.6, 0.9), cache,
+                         fingerprint="price", rules="rules") == ([], {1})
+    assert seen == [judge.DEFAULT_MODEL]
 
 
 def test_replay_measures_missed_positions_and_validates_black_risk():

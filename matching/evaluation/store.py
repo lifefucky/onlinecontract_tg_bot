@@ -13,15 +13,16 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Iterator
 
-from openai import APIError
+from openai import APIError, APIResponseValidationError, APITimeoutError
 
 from matching.catalog import price_fingerprint
 from matching.config import EMBED_MODEL
-from matching.evaluation.judge import Judge, JudgeResponseError, Verdict, error_usage, judge_input
+from matching.evaluation.judge import Judge, JudgeInput, JudgeResponseError, Verdict, configured_models, error_usage, judge_input
 from matching.evaluation.policy import canonical_json, digest
 
 EVIDENCE_VERSION = "positional-v2"
 RETENTION_DAYS = 90
+FALLBACK_STATUSES = frozenset({"timeout", "length", "invalid"})
 logger = logging.getLogger(__name__)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS judge_attempts (
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS judge_attempts_started_at ON judge_attempts (started_at);
+CREATE INDEX IF NOT EXISTS judge_attempts_cache_source ON judge_attempts (cache_key, source, id DESC);
 CREATE TABLE IF NOT EXISTS matcher_starts (
     id INTEGER PRIMARY KEY,
     state TEXT NOT NULL,
@@ -193,43 +195,76 @@ class JudgeCache:
     def __init__(self, path: Path, limit: int, *, source: str = "evaluation") -> None:
         self.path = path
         self.remaining = limit
-        self.judge = Judge()
+        primary, fallback = configured_models()
+        self.judge = Judge(primary)
+        self.fallback = Judge(fallback) if fallback is not None else None
+        self.version = (digest([self.judge.version, self.fallback.version, sorted(FALLBACK_STATUSES)])
+                        if self.fallback is not None else self.judge.version)
         self.source = source
 
     def key(self, line: dict, fingerprint: str, rules: str) -> str:
-        return self.judge.key(judge_input(line), fingerprint, rules)
+        return self.judge.key(judge_input(line), fingerprint, rules, version=self.version)
 
     def get(self, line: dict, fingerprint: str, rules: str, *, call: bool) -> Verdict | None:
         payload = judge_input(line)
-        key = self.judge.key(payload, fingerprint, rules)
+        key = self.judge.key(payload, fingerprint, rules, version=self.version)
         with connect(self.path, readonly=not call) as db:
             row = db.execute("SELECT payload FROM judgements WHERE key = ?", (key,)).fetchone()
             if row:
                 return Verdict.model_validate_json(row[0])
             if not call or self.remaining <= 0:
                 return None
+            previous = None
+            if self.fallback is not None:
+                previous = db.execute(
+                    "SELECT model, status FROM judge_attempts WHERE cache_key = ? AND source = ? ORDER BY id DESC LIMIT 1",
+                    (key, self.source),
+                ).fetchone()
+        if (self.fallback is not None and previous and previous[0] == self.judge.model
+                and previous[1] in FALLBACK_STATUSES):
+            return self._invoke(self.fallback, key, payload)
+
+        try:
+            return self._invoke(self.judge, key, payload)
+        except (JudgeResponseError, APIError) as exc:
+            if self.fallback is None or self._status(exc) not in FALLBACK_STATUSES:
+                raise
+        if self.remaining <= 0:
+            return None
+        return self._invoke(self.fallback, key, payload)
+
+    @staticmethod
+    def _status(exc: JudgeResponseError | APIError) -> str:
+        if isinstance(exc, JudgeResponseError):
+            return exc.status
+        if isinstance(exc, APITimeoutError) or getattr(exc, "status_code", None) in (408, 504):
+            return "timeout"
+        if isinstance(exc, APIResponseValidationError):
+            return "invalid"
+        return "provider_error"
+
+    def _invoke(self, judge: Judge, key: str, payload: JudgeInput) -> Verdict:
+        with connect(self.path) as db:
             attempt_id = db.execute(
                 "INSERT INTO judge_attempts (started_at, cache_key, model, version, source, status, usage) "
                 "VALUES (?, ?, ?, ?, ?, 'started', '{}')",
-                (datetime.now(timezone.utc).isoformat(timespec="microseconds"), key, self.judge.model,
-                 self.judge.version, self.source),
+                (datetime.now(timezone.utc).isoformat(timespec="microseconds"), key, judge.model,
+                 judge.version, self.source),
             ).lastrowid
         self.remaining -= 1
         try:
-            verdict, usage = self.judge.evaluate(payload)
-        except JudgeResponseError as exc:
-            self._finish(attempt_id, key, exc.status, exc.usage, error=type(exc).__name__)
-            raise
-        except APIError as exc:
-            self._finish(attempt_id, key, "provider_error", error_usage(exc), error=type(exc).__name__)
+            verdict, usage = judge.evaluate(payload)
+        except (JudgeResponseError, APIError) as exc:
+            usage = exc.usage if isinstance(exc, JudgeResponseError) else error_usage(exc)
+            self._finish(judge, attempt_id, key, self._status(exc), usage, error=type(exc).__name__)
             raise
         except Exception as exc:
-            self._finish(attempt_id, key, "error", {}, error=type(exc).__name__)
+            self._finish(judge, attempt_id, key, "error", {}, error=type(exc).__name__)
             raise
-        self._finish(attempt_id, key, "ok", usage, verdict=verdict)
+        self._finish(judge, attempt_id, key, "ok", usage, verdict=verdict)
         return verdict
 
-    def _finish(self, attempt_id: int, key: str, status: str, usage: dict, *,
+    def _finish(self, judge: Judge, attempt_id: int, key: str, status: str, usage: dict, *,
                 error: str | None = None, verdict: Verdict | None = None) -> None:
         now = datetime.now(timezone.utc).isoformat(timespec="microseconds")
         raw = canonical_json(usage)
@@ -241,9 +276,9 @@ class JudgeCache:
             if verdict is not None:
                 db.execute(
                     "INSERT OR IGNORE INTO judgements VALUES (?, ?, ?, ?, ?, ?)",
-                    (key, now, self.judge.model, self.judge.version, verdict.model_dump_json(), raw),
+                    (key, now, judge.model, judge.version, verdict.model_dump_json(), raw),
                 )
         logger.info("judge attempt source=%s model=%s status=%s input_tokens=%s output_tokens=%s "
-                    "reasoning_tokens=%s cost_rub=%s", self.source, self.judge.model, status,
+                    "reasoning_tokens=%s cost_rub=%s", self.source, judge.model, status,
                     usage.get("input_tokens"), usage.get("output_tokens"), usage.get("reasoning_tokens"),
                     usage.get("cost_rub"))

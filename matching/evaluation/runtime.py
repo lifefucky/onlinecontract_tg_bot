@@ -14,6 +14,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from matching.config import REPO_ROOT
+from matching.evaluation.judge import configured_models
 from matching.evaluation.policy import DELIVERY_POLICY_PATH, DeliveryPolicy, canonical_json, load_delivery_policy, storage_path
 from matching.evaluation.store import connect
 from misc.load_env import env_source
@@ -28,7 +29,7 @@ def _code_version() -> dict:
                      "matching/match.py", "matching/product_match.py", "matching/products.py",
                      "matching/search.py", "matching/lexical.py",
                      "matching/evaluation/runtime.py", "matching/evaluation/policy.py",
-                     "matching/evaluation/live.py", "matching/evaluation/judge.py"):
+                     "matching/evaluation/live.py", "matching/evaluation/judge.py", "matching/evaluation/store.py"):
         fingerprint.update(hashlib.sha256((REPO_ROOT / relative).read_bytes()).digest())
     revision = None
     if (REPO_ROOT / ".git").exists():
@@ -51,16 +52,18 @@ def record_matcher_start() -> tuple[dict, DeliveryPolicy | None]:
                   "set" if os.environ[key].strip() else "empty"} for key in ENV_KEYS
         },
         "policy_file": str(DELIVERY_POLICY_PATH), "policy_version": None,
-        "thresholds": None, "judge_calls_per_poll": None, "previous": None,
+        "thresholds": None, "judge_calls_per_poll": None, "judge_models": None, "previous": None,
     }
     policy = None
     try:
         policy = load_delivery_policy(DELIVERY_POLICY_PATH)
+        primary, fallback = configured_models()
         event.update(
             state="cascade" if policy.thresholds is not None else "legacy", reason="policy_loaded",
             policy_version=policy.version,
             thresholds=asdict(policy.thresholds) if policy.thresholds is not None else None,
             judge_calls_per_poll=policy.calls_per_poll,
+            judge_models={"primary": primary, "fallback": fallback} if policy.thresholds is not None else None,
         )
     except ValueError as exc:
         event.update(state="paused", reason="invalid_policy", configuration_error=str(exc))

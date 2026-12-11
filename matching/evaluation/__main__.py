@@ -103,7 +103,7 @@ def report(cohort: list[dict], cache: JudgeCache, args: argparse.Namespace) -> d
     groups = sorted({digest(label.group or f"procedure:{row['procedure_id']}") for row in cohort
                      for index in range(1, len(row["lines"]) + 1)
                      if (label := labels.get((row["id"], index))) is not None})
-    version = {"judge": cache.judge.version, "rules": all_rules, "catalogs": catalogs}
+    version = {"judge": cache.version, "rules": all_rules, "catalogs": catalogs}
     window = {"start": args.start.date().isoformat(), "end": args.end.date().isoformat()}
     constraints = {name: getattr(args, name) for name in ("max_auto_error", "max_gray_loss", "min_precision", "max_unique")}
     if args.confirm:
