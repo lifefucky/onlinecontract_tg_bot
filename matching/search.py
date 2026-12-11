@@ -7,10 +7,11 @@ import re
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 
 from matching.attributes import false_friend
 from matching.catalog import Sku
+from matching.product_match import ProductDescription, describe_product, product_evidence
 from matching.products import (
     ambiguous_type,
     article_codes,
@@ -110,6 +111,46 @@ class PriceSearch:
             for term in sorted(terms):
                 self.by_term[term].append(i)
         self.weight = {term: math.log1p(len(self.skus) / len(ids)) for term, ids in self.by_term.items()}
+
+    @cached_property
+    def product_index(self) -> dict[str, list[tuple[int, ProductDescription]]]:
+        index = defaultdict(list)
+        for i, sku in enumerate(self.skus):
+            description = describe_product(sku.name)
+            for key in {description.kind, description.head}:
+                if key:
+                    index[key].append((i, description))
+        return index
+
+    def product_candidates(self, text: str, *, disabled: frozenset[str], limit: int) -> list[tuple[Sku, str]]:
+        request = describe_product(text)
+        if not (request.kind or request.head):
+            return []
+        ranked = {}
+        keys = [key for key in self.product_index if key == request.head or same_type(request.kind, key)
+                or same_type(key, request.kind)]
+        for key in keys:
+            for i, description in self.product_index[key]:
+                sku = self.skus[i]
+                if i in ranked or sku.category.casefold() in disabled:
+                    continue
+                if evidence := product_evidence(request, description):
+                    priority = (evidence == "exact", bool(request.kind and request.kind == description.kind),
+                                len(request.context & description.context), -i)
+                    ranked[i] = priority, evidence
+        # Keep distinct catalogue entries in a stable order when descriptions give equal evidence.
+        candidates = []
+        seen = set()
+        for i in sorted(ranked, key=lambda i: ranked[i][0], reverse=True):
+            sku = self.skus[i]
+            identity = sku.name, sku.ean, sku.sheet, sku.category
+            if identity in seen:
+                continue
+            seen.add(identity)
+            candidates.append((sku, ranked[i][1]))
+            if len(candidates) == limit:
+                break
+        return candidates
 
     def assess(
         self,

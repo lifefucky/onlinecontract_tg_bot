@@ -13,9 +13,10 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from matching.config import OPENAI_API_KEY, OPENAI_BASE_URL
 from matching.evaluation.policy import canonical_json, digest
+from matching.product_match import describe_product, product_line
 
-PROMPT_VERSION = "v1"
-SCHEMA_VERSION = "1"
+PROMPT_VERSION = "v2"
+SCHEMA_VERSION = "2"
 DEFAULT_MODEL = "openai/gpt-5-mini"
 MAX_OUTPUT_TOKENS = 4096
 
@@ -69,40 +70,38 @@ def error_usage(error: Exception) -> dict:
 class CandidateInput(BaseModel):
     id: str
     name: str
-    ean: str | None
 
 
 class JudgeInput(BaseModel):
     name: str
-    unit: str | None
+    procedure_name: str | None
     candidates: list[CandidateInput]
 
 
 class Verdict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    profile: Literal["fit", "out", "unknown"]
-    sku_fit: Literal["match", "conflict", "unknown"]
+    decision: Literal["подходит", "не подходит"]
     candidate_id: str | None
     reason: str
 
     @model_validator(mode="after")
     def validate_verdict(self) -> Self:
-        if (self.sku_fit == "unknown") != (self.candidate_id is None):
-            raise ValueError("candidate ID is required for a match or conflict only")
-        if self.sku_fit == "match" and self.profile != "fit":
-            raise ValueError("a match requires a compatible product profile")
+        if (self.decision == "подходит") != (self.candidate_id is not None):
+            raise ValueError("a candidate ID is required only for a positive decision")
         if not self.reason.strip():
             raise ValueError("a verdict requires a reason")
         return self
 
 
 def judge_input(line: dict) -> JudgeInput:
-    return JudgeInput.model_validate({
-        "name": line["tender_name"],
-        "unit": str(line["unit"]) if line.get("unit") else None,
-        "candidates": line.get("candidates", []),
-    })
+    line = product_line(line)
+    return JudgeInput(
+        name=describe_product(line["tender_name"]).text,
+        procedure_name=describe_product(line.get("procedure_name") or "").text or None,
+        candidates=[CandidateInput(id=candidate["id"], name=describe_product(candidate["name"]).text)
+                    for candidate in line.get("candidates") or []],
+    )
 
 
 class Judge:
@@ -149,10 +148,3 @@ class Judge:
         if verdict.candidate_id is not None and verdict.candidate_id not in {item.id for item in payload.candidates}:
             raise JudgeResponseError("invalid", "the verdict names an unknown SKU", usage)
         return verdict, usage
-
-
-def confirms_match(line: dict, verdict: Verdict) -> bool:
-    return verdict.sku_fit == "match" and any(
-        candidate["id"] == verdict.candidate_id and not candidate["differences"]
-        for candidate in line["candidates"]
-    )

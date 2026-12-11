@@ -4,10 +4,14 @@ import json
 from datetime import datetime, timezone
 
 import httpx
+import numpy as np
 import pytest
 from langchain_openai import ChatOpenAI
 from openai import APIError
 
+from matching.attributes import cleanup_embed
+from matching.catalog import Sku
+from matching.categories import NEGATIVE_SAMPLES
 from matching.evaluation import judge, runtime
 from matching.evaluation.__main__ import main
 from matching.evaluation.judge import Judge, JudgeResponseError, Verdict, judge_input
@@ -15,11 +19,12 @@ from matching.evaluation.live import apply_cascade
 from matching.evaluation.policy import Thresholds
 from matching.evaluation.report import Label, replay, upper_error_bound
 from matching.evaluation.store import JudgeCache, connect, save_snapshots, snapshot_rows, snapshot_rules
+from matching.match import build_index, classify_procedure
 
 
-def position(score, *, conflict=False, name="Мыло жидкое"):
+def position(score, *, conflict=False, name="Мыло жидкое", candidate_name="Мыло жидкое"):
     return {"tender_name": name, "primary_score": score, "candidates": [
-        {"id": "sku", "name": "Мыло 500 мл", "category": "мыло", "ean": None,
+        {"id": "sku", "name": candidate_name, "category": "мыло", "ean": None,
          "status": "conflict" if conflict else "match", "differences": ["объём"] if conflict else [], "missing": []},
     ]}
 
@@ -29,15 +34,18 @@ def snapshot(id, lines, *, bucket="drop"):
 
 
 def accept():
-    return Verdict(profile="fit", sku_fit="match", candidate_id="sku", reason="Совпадает")
+    return Verdict(decision="подходит", candidate_id="sku", reason="Совпадает")
 
 
-def test_routes_on_boundaries_conflicts_and_unscored_positions():
+def test_routes_on_boundaries_and_description_only_evidence():
     policy = Thresholds(0.6, 0.9)
     assert policy.route(position(0.59)) == "drop"
     assert policy.route(position(0.6)) == "judge"
     assert policy.route(position(0.9)) == "auto"
-    assert policy.route(position(0.95, conflict=True)) == "judge"
+    assert policy.route(position(0.95, conflict=True)) == "auto"
+    assert policy.route(position(0.95, name="Мыло хозяйственное")) == "judge"
+    assert policy.route(position(0.95, name="Дозатор для жидкого мыла")) == "drop"
+    assert policy.route(position(0.1, name="Мыло жидкое 1 л", candidate_name="Мыло жидкое 0,5 л")) == "judge"
     assert policy.route(position(None)) == "judge"
     assert policy.route({"primary_score": 1}) == "drop"
     assert Thresholds(0.6).route(position(1)) == "judge"
@@ -85,7 +93,7 @@ def test_matcher_startup_uses_versioned_policy_without_threshold_env(tmp_path, m
 
 def test_pending_positions_are_kept_for_retry_without_appearing_in_card(tmp_path, monkeypatch):
     monkeypatch.setattr(Judge, "evaluate", lambda self, payload: (accept(), {}))
-    records = [snapshot(1, [position(0.7), position(0.7, name="Ожидает LLM")])]
+    records = [snapshot(1, [position(0.7), position(0.7, name="Мыло жидкое для рук")])]
     outcomes, retry = apply_cascade(
         records, Thresholds(0.6, 0.9), JudgeCache(tmp_path / "eval.db", 1),
         fingerprint="price", rules="rules",
@@ -124,9 +132,46 @@ def test_live_judge_result_is_cached_and_budget_misses_retry(tmp_path, monkeypat
     assert retry == {2}
     results, retry = apply_cascade(records[:1], Thresholds(0.6, 0.9), JudgeCache(db, 0), **kwargs)
     assert len(results) == 1 and not retry
-    results, retry = apply_cascade([snapshot(5, [position(0.95, conflict=True)])],
-                                   Thresholds(0.6, 0.9), JudgeCache(db, 0), **kwargs)
-    assert results[0]["bucket"] == "borderline" and not retry
+    pending = [snapshot(5, [position(0.95, name="Мыло для рук")])]
+    results, retry = apply_cascade(pending, Thresholds(0.6, 0.9), JudgeCache(db, 0), **kwargs)
+    assert results == [] and retry == {5}
+
+    def reject(self, payload):
+        return Verdict(decision="не подходит", candidate_id=None, reason="Разное назначение"), {}
+
+    monkeypatch.setattr(Judge, "evaluate", reject)
+    assert apply_cascade(pending, Thresholds(0.6, 0.9), JudgeCache(db, 1), **kwargs) == ([], set())
+    assert apply_cascade(pending, Thresholds(0.6, 0.9), JudgeCache(db, 0), **kwargs) == ([], set())
+
+
+def test_classifier_filters_code_and_false_purpose_before_judging(tmp_path, monkeypatch):
+    requested = ["FKS90006", "184186-R", "154615", "Размер XL, цвет фиолетовый, 250 мл",
+                 "Пластина концевая SUS316L; для M10MFD Alfa Laval",
+                 "Мыло жидкое 500 мл, арт. 154615"]
+    names = ["Санитарное средство 1 л, арт. 154615", "Н.К.м/т 90г Вазелиновое, арт. FKS90006",
+             "Пластины попереч. КОМАРОФФ СЕМЬЯ, 10 шт.", "Мыло жидкое 1 л, арт. 991123"]
+    skus = [Sku(name, name.casefold(), "Прайс", None, None, "Мыло") for name in names]
+    vectors = {cleanup_embed(text): np.array([1.0, 0.0]) for text in (*requested, *names, *NEGATIVE_SAMPLES)}
+    record = classify_procedure({"id": 81, "name": "Хозяйственные товары"},
+                                [{"name": name} for name in requested], build_index(skus, vectors), vectors,
+                                capture_evaluation=True)
+    assert [line["candidates"] for line in record["lines"][:-1]] == [[], [], [], [], []]
+    [soap] = record["lines"][-1]["candidates"]
+    assert soap["name"] == names[-1]
+    assert record["lines"][-1]["primary_score"] is None
+    seen = []
+
+    def evaluate(self, payload):
+        seen.append(payload.model_dump())
+        return Verdict(decision="подходит", candidate_id=soap["id"], reason="Жидкое мыло"), {}
+
+    monkeypatch.setattr(Judge, "evaluate", evaluate)
+    records, retry = apply_cascade([record], Thresholds(0.430, 0.794), JudgeCache(tmp_path / "eval.db", 1),
+                                   fingerprint="price", rules="rules")
+    assert not retry
+    assert seen == [{"name": "мыло жидкое", "procedure_name": "хозяйственные товары",
+                     "candidates": [{"id": soap["id"], "name": "мыло жидкое"}]}]
+    assert [line["tender_name"] for line in records[0]["lines"] if line["relation"] == "in_scope"] == requested[-1:]
 
 
 def test_structured_proxy_request_uses_pydantic_and_rejects_unknown_sku(monkeypatch):
@@ -159,6 +204,8 @@ def test_structured_proxy_request_uses_pydantic_and_rejects_unknown_sku(monkeypa
                          "cache_read_tokens": 1, "reasoning_tokens": 1,
                          "cost_rub": "0.0012", "request_id": "proxy-test"}
         assert payloads[0]["response_format"]["type"] == "json_schema"
+        decision = payloads[0]["response_format"]["json_schema"]["schema"]["properties"]["decision"]
+        assert decision["enum"] == ["подходит", "не подходит"]
         assert payloads[0]["max_completion_tokens"] == 4096
         assert "primary_score" not in payloads[0]["messages"][-1]["content"]
         response_id = "outside-input"

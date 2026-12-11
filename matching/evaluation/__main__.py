@@ -19,6 +19,7 @@ from matching.evaluation.policy import Thresholds, canonical_json, digest, stora
 from matching.evaluation.report import Label, replay
 from matching.evaluation.runtime import matcher_start_history
 from matching.evaluation.store import JudgeCache, connect, snapshot_rows, usage_report
+from matching.product_match import product_line
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +96,7 @@ def passes(metrics: dict, args: argparse.Namespace, *, confirmation: bool) -> bo
 
 
 def report(cohort: list[dict], cache: JudgeCache, args: argparse.Namespace) -> dict:
+    cohort = [{**row, "lines": [product_line(line) for line in row["lines"]]} for row in cohort]
     labels = load_labels(args.labels, cohort)
     all_rules = sorted({row["rules"] for row in cohort})
     catalogs = sorted({row["fingerprint"] for row in cohort})

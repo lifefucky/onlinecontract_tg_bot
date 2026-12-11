@@ -24,6 +24,7 @@ from matching.config import (
 )
 from matching.errors import PipelineError
 from matching.evaluation.policy import sku_id
+from matching.product_match import describe_product
 from matching.products import product_text, product_type, same_type
 from matching.search import PROFILE_FIT, PROFILE_OUT, PriceSearch
 
@@ -144,6 +145,7 @@ def analyze_text(
     unit: Any = None,
     price: Any = None,
     capture_evaluation: bool = False,
+    procedure_name: str = "",
 ) -> dict[str, Any]:
     vector = vectors.get(cleanup_embed(text))
     scores, neighbors = _semantic_neighbors(index, vector, disabled) if vector is not None else (None, [])
@@ -183,35 +185,32 @@ def analyze_text(
         record["sku_missing"] = list(primary.missing)
         record["match_methods"] = list(primary.methods)
     if capture_evaluation:
-        raw_neighbors = (
-            (index.names[i] for i in _top_indexes(scores, 8)) if scores is not None else ()
-        )
-        evidence = index.search.assess(
-            text, semantic=raw_neighbors, disabled=disabled,
-            candidate_limit=8, for_evaluation=True,
-        )
         candidates = [
             {
-                "id": sku_id(candidate.sku.name, candidate.sku.ean, candidate.sku.sheet, candidate.sku.category),
-                "name": candidate.sku.name,
-                "ean": candidate.sku.ean,
-                "category": candidate.sku.category,
-                "status": candidate.status,
-                "differences": candidate.differences,
-                "missing": candidate.missing,
+                "id": sku_id(sku.name, sku.ean, sku.sheet, sku.category),
+                "name": sku.name,
+                "category": sku.category,
+                "product_evidence": evidence,
             }
-            for candidate in evidence.candidates
+            for sku, evidence in index.search.product_candidates(text, disabled=disabled, limit=8)
         ]
         record["candidates"] = candidates
+        record["procedure_name"] = procedure_name
         record["primary_score"] = None
-        record["catalog_exclusion"] = evidence.profile == PROFILE_OUT
-        if candidates and vector is not None:
-            sku_vector = vectors.get(cleanup_embed(candidates[0]["name"]))
-            if sku_vector is not None:
-                pair_score = float(sku_vector @ vector)
-                if isfinite(pair_score) and np.any(vector) and np.any(sku_vector):
+        if candidates:
+            query_vector = _description_vector(text, vectors)
+            sku_vector = _description_vector(candidates[0]["name"], vectors)
+            if query_vector is not None and sku_vector is not None:
+                pair_score = float(sku_vector @ query_vector)
+                if isfinite(pair_score) and np.any(query_vector) and np.any(sku_vector):
                     record["primary_score"] = max(-1.0, min(1.0, pair_score))
     return record
+
+
+def _description_vector(name: str, vectors: dict[str, np.ndarray]) -> np.ndarray | None:
+    description = describe_product(name)
+    key = cleanup_embed(name) if description.unchanged else cleanup_embed(description.text)
+    return vectors.get(key)
 
 
 def _sheet_lines(
@@ -221,6 +220,7 @@ def _sheet_lines(
     *,
     disabled: frozenset[str],
     capture_evaluation: bool = False,
+    procedure_name: str = "",
 ) -> list[dict]:
     lines: list[dict] = []
     for position in positions:
@@ -234,6 +234,7 @@ def _sheet_lines(
                 unit=position.get("unit"),
                 price=position.get("price"),
                 capture_evaluation=capture_evaluation,
+                procedure_name=procedure_name,
             )
         )
     return lines
@@ -311,7 +312,8 @@ def classify_procedure(
     capture_evaluation: bool = False,
 ) -> dict[str, Any]:
     disabled = disabled if disabled is not None else frozenset()
-    lines = _sheet_lines(positions, index, vectors, disabled=disabled, capture_evaluation=capture_evaluation)
+    lines = _sheet_lines(positions, index, vectors, disabled=disabled, capture_evaluation=capture_evaluation,
+                         procedure_name=procedure.get("name") or "")
     if capture_evaluation:
         # A dropped sheet may be promoted by the positional cascade and needs a complete card.
         return _classify_lines(procedure, lines, keep_drop_details=True)

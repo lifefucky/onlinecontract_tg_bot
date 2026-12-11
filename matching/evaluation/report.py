@@ -8,8 +8,9 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from matching.evaluation.judge import Verdict, confirms_match
+from matching.evaluation.judge import Verdict
 from matching.evaluation.policy import Thresholds
+from matching.product_match import product_line
 
 
 class Label(BaseModel):
@@ -67,7 +68,8 @@ def replay(
             continue
         procedure_fit = procedure_accepted = procedure_hit = False
         complete = bool(snapshot["lines"])
-        for line_num, line in enumerate(snapshot["lines"], 1):
+        for line_num, original in enumerate(snapshot["lines"], 1):
+            line = product_line(original)
             key = snapshot["id"], line_num
             label = labels.get(key)
             route = thresholds.route(line)
@@ -84,10 +86,8 @@ def replay(
                 requests.add(cache_key)
                 if verdict is None:
                     counts["pending"] += 1
-                elif confirms_match(line, verdict):
+                elif verdict.decision == "подходит":
                     selected = verdict.candidate_id
-                elif verdict.sku_fit != "conflict":
-                    counts["review"] += 1
             procedure_accepted |= selected is not None
             if label is None:
                 complete = False

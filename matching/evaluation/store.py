@@ -20,7 +20,7 @@ from matching.config import EMBED_MODEL
 from matching.evaluation.judge import Judge, JudgeResponseError, Verdict, error_usage, judge_input
 from matching.evaluation.policy import canonical_json, digest
 
-EVIDENCE_VERSION = "positional-v1"
+EVIDENCE_VERSION = "positional-v2"
 RETENTION_DAYS = 90
 logger = logging.getLogger(__name__)
 SCHEMA = """

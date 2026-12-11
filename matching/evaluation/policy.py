@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 from matching.config import DATA_DIR, REPO_ROOT
+from matching.product_match import product_line
 
 Route = Literal["drop", "judge", "auto"]
 
@@ -76,6 +77,7 @@ class Thresholds:
             raise ValueError("thresholds must satisfy -1 <= gray < black <= 1 (black may be disabled)")
 
     def route(self, line: dict) -> Route:
+        line = product_line(line)
         candidates = line.get("candidates") or []
         if not candidates:
             return "drop"
@@ -87,9 +89,7 @@ class Thresholds:
             return "drop"
         if (
             self.black is not None and score >= self.black
-            and not line.get("catalog_exclusion")
-            and primary["status"] == "match"
-            and not primary["differences"] and not primary["missing"]
+            and primary["product_evidence"] == "exact"
         ):
             return "auto"
         return "judge"

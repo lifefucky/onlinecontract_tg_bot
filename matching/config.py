@@ -53,6 +53,7 @@ EMBED_MODEL = "baai/bge-m3"
 EMBED_BATCH = 64
 
 METHOD = "public_text_catalog_hybrid_v1"
+PRODUCT_MATCH_VERSION = "product-description-v1"
 
 # A price position counts as a neighbor when its cosine reaches this floor.
 # 0.58 is the old near-match floor. It is not an attribute threshold.
@@ -98,6 +99,7 @@ def rules_version() -> str:
 
     payload = {
         "matcher": METHOD,
+        "product_match": PRODUCT_MATCH_VERSION,
         "categories": category_signature(),
         "disabled": sorted(disabled_categories()),
         "fit_min_cosine": FIT_MIN_COSINE,

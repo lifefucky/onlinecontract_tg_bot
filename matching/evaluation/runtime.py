@@ -25,6 +25,8 @@ ENV_KEYS = ("MATCH_GRAY_THRESHOLD", "MATCH_BLACK_THRESHOLD", "MATCH_CASCADE_MODE
 def _code_version() -> dict:
     fingerprint = hashlib.sha256()
     for relative in ("jobs/intersection_feed.py", "matching/config.py", "misc/load_env.py",
+                     "matching/match.py", "matching/product_match.py", "matching/products.py",
+                     "matching/search.py", "matching/lexical.py",
                      "matching/evaluation/runtime.py", "matching/evaluation/policy.py",
                      "matching/evaluation/live.py", "matching/evaluation/judge.py"):
         fingerprint.update(hashlib.sha256((REPO_ROOT / relative).read_bytes()).digest())
