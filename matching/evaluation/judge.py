@@ -17,7 +17,7 @@ from matching.product_match import describe_product, product_line
 
 PROMPT_VERSION = "v2"
 SCHEMA_VERSION = "2"
-DEFAULT_MODEL = "openai/gpt-5-mini"
+DEFAULT_MODEL = "openai/gpt-5.4-mini"
 MAX_OUTPUT_TOKENS = 4096
 
 
